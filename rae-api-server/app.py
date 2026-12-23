@@ -25,11 +25,14 @@ from pydantic import BaseModel, Field
 from extractor import extract_from_har, extract_website_json, normalize_url
 from tunnel import TunnelManager
 
+IS_VERCEL = bool(os.environ.get("VERCEL"))
 IS_FROZEN = getattr(sys, "frozen", False)
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
 
-if IS_FROZEN:
+if IS_VERCEL:
+    DATA_ROOT = Path("/tmp/snapapi/data")
+elif IS_FROZEN:
     _local_app = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
     DATA_ROOT = _local_app / "SnapAPI" / "data"
 else:
@@ -122,7 +125,7 @@ async def _periodic_cleanup_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cleanup_expired_sites()
-    if os.environ.get("RAE_AUTO_TUNNEL", "1") == "1":
+    if not IS_VERCEL and os.environ.get("RAE_AUTO_TUNNEL", "1") == "1":
         cfg = _load_config()
         tunnel_manager.start(8787, tunnel_token=cfg.get("tunnel_token"))
     task = asyncio.create_task(_periodic_cleanup_loop())
