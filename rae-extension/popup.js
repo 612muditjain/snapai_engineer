@@ -1,4 +1,6 @@
-const API_BASE = "http://127.0.0.1:8787";
+const CLOUD_API_BASE = "https://snapai-ten.vercel.app";
+const LOCAL_API_BASE = "http://127.0.0.1:8787";
+let API_BASE = CLOUD_API_BASE;
 const extApi = globalThis.browser || globalThis.chrome;
 
 const urlInput = document.getElementById("urlInput");
@@ -62,21 +64,37 @@ function hideStatus() {
   statusBox.classList.add("hidden");
 }
 
-async function checkServerHealth() {
-  try {
-    const res = await fetch(`${API_BASE}/health`, { method: "GET" });
-    if (res.ok) {
-      serverOnline = true;
-      serverBadge.textContent = "API Server Online";
-      serverBadge.className = "badge badge-online";
-      await loadSavedSites();
-      return true;
+function updateQuickNavLinks() {
+  document.querySelectorAll(".quick-nav a").forEach((a) => {
+    if (a.id === "adminDashLink" && ownerId) {
+      a.href = `${API_BASE}/admin?owner_id=${encodeURIComponent(ownerId)}`;
+    } else if (a.textContent.includes("Landing")) {
+      a.href = `${API_BASE}/`;
+    } else if (a.textContent.includes("Docs")) {
+      a.href = `${API_BASE}/docs`;
     }
-  } catch {
-    // Server offline
+  });
+}
+
+async function checkServerHealth() {
+  for (const base of [LOCAL_API_BASE, CLOUD_API_BASE]) {
+    try {
+      const res = await fetch(`${base}/health`, { method: "GET" });
+      if (res.ok) {
+        API_BASE = base;
+        serverOnline = true;
+        serverBadge.textContent = base === LOCAL_API_BASE ? "Local Server Online" : "Cloud API Online";
+        serverBadge.className = "badge badge-online";
+        updateQuickNavLinks();
+        await loadSavedSites();
+        return true;
+      }
+    } catch {
+      // Try next backend
+    }
   }
   serverOnline = false;
-  serverBadge.textContent = "Server Offline (Tab Mode)";
+  serverBadge.textContent = "Offline (Tab Mode)";
   serverBadge.className = "badge badge-offline";
   return false;
 }

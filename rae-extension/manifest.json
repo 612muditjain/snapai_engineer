@@ -15,6 +15,7 @@
     "storage"
   ],
   "host_permissions": [
+    "https://snapai-ten.vercel.app/*",
     "http://127.0.0.1:8787/*",
     "http://localhost:8787/*"
   ],

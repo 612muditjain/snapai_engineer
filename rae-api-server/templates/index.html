@@ -3,92 +3,125 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SnapAPI — Website to Live JSON API</title>
+  <title>SnapAPI — Turn Any Website Into a Live JSON API</title>
   <style>
     :root {
-      --bg: #0b0d13;
-      --surface: #141824;
-      --surface-2: #1b2030;
-      --border: #272d40;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-2: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
       --accent: #e50d75;
-      --accent-2: #7c3aed;
-      --ok: #22c55e;
+      --accent-dark: #be185d;
+      --indigo: #4f46e5;
+      --ok: #16a34a;
+      --shadow: 0 10px 30px -10px rgba(15, 23, 42, 0.08);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      background: radial-gradient(circle at top right, rgba(229, 13, 117, 0.14), transparent 40%),
-                  radial-gradient(circle at top left, rgba(124, 58, 237, 0.12), transparent 40%),
-                  var(--bg);
+      background:
+        radial-gradient(circle at 85% 0%, rgba(229, 13, 117, 0.08), transparent 42%),
+        radial-gradient(circle at 10% 10%, rgba(79, 70, 229, 0.07), transparent 42%),
+        var(--bg);
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      line-height: 1.5;
+      line-height: 1.55;
     }
-    .container { max-width: 1080px; margin: 0 auto; padding: 24px 20px 60px; }
+    .container { max-width: 1040px; margin: 0 auto; padding: 20px 20px 64px; }
     .nav {
       display: flex; align-items: center; justify-content: space-between;
-      padding: 12px 0 28px; gap: 16px; flex-wrap: wrap;
+      padding: 10px 0 28px; gap: 16px; flex-wrap: wrap;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; }
-    .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
-    .nav-links { display: flex; gap: 10px; align-items: center; }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-weight: 800; font-size: 20px; letter-spacing: -0.3px; color: var(--text);
+    }
+    .dot {
+      width: 12px; height: 12px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--indigo));
+      box-shadow: 0 0 10px rgba(229, 13, 117, 0.45);
+    }
+    .nav-links { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .btn {
-      display: inline-flex; align-items: center; gap: 6px;
-      border: 1px solid transparent; border-radius: 8px;
-      padding: 9px 16px; font-size: 13.5px; font-weight: 600;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      border: 1px solid transparent; border-radius: 10px;
+      padding: 10px 18px; font-size: 13.5px; font-weight: 600;
       text-decoration: none; cursor: pointer; color: #fff;
-      background: linear-gradient(135deg, var(--accent), #be185d);
+      background: linear-gradient(135deg, var(--accent), var(--accent-dark));
+      box-shadow: 0 4px 12px rgba(229, 13, 117, 0.22);
+      transition: transform 0.12s ease, opacity 0.15s ease;
     }
-    .btn:hover { opacity: 0.92; }
+    .btn:hover { opacity: 0.94; transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
     .btn-ghost {
       background: var(--surface); border-color: var(--border); color: var(--text);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
     }
     .btn-ghost:hover { background: var(--surface-2); }
-    .hero { text-align: center; padding: 24px 0 36px; }
+    .hero { text-align: center; padding: 20px 0 30px; }
     .pill {
-      display: inline-block; padding: 5px 12px; border-radius: 999px;
-      background: rgba(229, 13, 117, 0.14); border: 1px solid rgba(229, 13, 117, 0.35);
-      color: #f9a8d4; font-size: 12px; font-weight: 600; margin-bottom: 14px;
+      display: inline-block; padding: 5px 14px; border-radius: 999px;
+      background: rgba(229, 13, 117, 0.08); border: 1px solid rgba(229, 13, 117, 0.22);
+      color: var(--accent-dark); font-size: 12px; font-weight: 600; margin-bottom: 14px;
     }
-    h1 { font-size: clamp(28px, 5vw, 44px); margin: 0 0 12px; line-height: 1.15; }
-    .hero p { color: var(--muted); max-width: 650px; margin: 0 auto 24px; font-size: 15.5px; }
+    h1 {
+      font-size: clamp(30px, 5vw, 46px); margin: 0 0 14px;
+      line-height: 1.15; letter-spacing: -0.8px; color: var(--text);
+    }
+    .hero p { color: var(--muted); max-width: 640px; margin: 0 auto 18px; font-size: 16px; }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 999px;
+      background: var(--surface); border: 1px solid var(--border);
+      font-size: 12.5px; color: var(--muted);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
     .card {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: 14px; padding: 20px; margin-bottom: 22px;
+      border-radius: 16px; padding: 24px; margin-bottom: 22px;
+      box-shadow: var(--shadow);
     }
     .try-row { display: flex; gap: 10px; flex-wrap: wrap; }
-    input[type="url"], input[type="text"] {
-      flex: 1; min-width: 240px; background: var(--bg);
-      border: 1px solid var(--border); border-radius: 8px;
-      color: var(--text); padding: 11px 14px; font-size: 14px; outline: none;
-    }
-    input:focus { border-color: var(--accent); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 22px; }
-    .feature h3 { margin: 0 0 6px; font-size: 15.5px; }
-    .feature p { margin: 0; color: var(--muted); font-size: 13.5px; }
-    .endpoint-bar {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px 14px; margin: 14px 0; flex-wrap: wrap;
-    }
-    code { color: #7dd3fc; font-family: Consolas, monospace; font-size: 13px; word-break: break-all; }
-    pre {
+    input[type="url"], input[type="text"], select {
       background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
-      padding: 14px; max-height: 320px; overflow: auto; font-size: 12.5px;
-      color: #cbd5e1; margin: 0;
+      color: var(--text); padding: 11px 14px; font-size: 14px; outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
-    .tab-btn {
-      background: var(--bg); border: 1px solid var(--border); color: var(--muted);
-      padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+    input[type="url"], input[type="text"] { flex: 1; min-width: 220px; }
+    input:focus, select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(229, 13, 117, 0.12);
     }
-    .tab-btn.active { border-color: var(--accent); color: #ff6cb2; background: rgba(229, 13, 117, 0.12); }
-    .hidden { display: none; }
-    ol { margin: 8px 0 0; padding-left: 20px; color: var(--muted); }
-    ol li { margin-bottom: 6px; }
-    ol strong { color: var(--text); }
+    .options-bar {
+      margin-top: 12px; display: flex; align-items: center;
+      gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--muted);
+    }
+    .endpoint-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 16px; margin: 16px 0; flex-wrap: wrap;
+    }
+    code { color: var(--indigo); font-family: Consolas, monospace; font-size: 13px; word-break: break-all; }
+    pre {
+      background: #0f172a; border-radius: 12px;
+      padding: 16px; max-height: 360px; overflow: auto; font-size: 12.5px;
+      color: #e2e8f0; margin: 0;
+    }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px; margin-top: 8px;
+    }
+    .feature { padding: 20px; margin-bottom: 0; }
+    .feature h3 { margin: 0 0 6px; font-size: 16px; color: var(--text); }
+    .feature p { margin: 0; color: var(--muted); font-size: 13.5px; }
+    .err-box {
+      margin-top: 12px; padding: 10px 14px; border-radius: 10px;
+      background: #fef2f2; border: 1px solid #fecaca;
+      color: #b91c1c; font-size: 13px;
+    }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
@@ -98,43 +131,37 @@
       <div class="nav-links">
         <a href="/admin" class="btn btn-ghost">Admin Dashboard</a>
         <a href="/docs" class="btn btn-ghost">API Docs</a>
-        <a href="/download/extension" class="btn btn-ghost">Extension (.zip)</a>
-        <a href="/download/exe" class="btn">Download Windows App (.exe)</a>
       </div>
     </nav>
 
     <section class="hero">
-      <span class="pill">7-Day Auto-Retention &bull; Postman Ready &bull; Live Public HTTPS URL</span>
+      <span class="pill">7-Day Retention &bull; Postman Ready &bull; Structured JSON</span>
       <h1>Turn Any Website Link Into a Live JSON API</h1>
-      <div id="tunnelBanner" style="margin:0 auto 14px;display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:var(--surface);border:1px solid var(--border);font-size:12.5px;">
-        <span style="width:8px;height:8px;border-radius:50%;background:#22c55e;display:inline-block;"></span>
-        <span id="tunnelText">Checking Live Public URL...</span>
-      </div>
       <p>
-        Paste any website URL below, use our Windows Software (.exe), or load our cross-browser extension.
-        Get a live REST endpoint you can hit directly from Postman, cURL, or your app, with full structured JSON data.
+        Paste any website URL below to extract structured JSON and generate a live REST endpoint
+        you can use directly in Postman, cURL, or your applications.
       </p>
-      <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
-        <a href="/download/exe" class="btn" style="padding:11px 20px;font-size:14.5px;">Download Windows Software (.exe)</a>
-        <a href="/download/extension" class="btn btn-ghost" style="padding:11px 20px;font-size:14.5px;">Download Browser Extension (.zip)</a>
+      <div class="status-pill">
+        <span style="width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block;"></span>
+        <span id="tunnelText">Checking API status...</span>
       </div>
     </section>
 
     <section class="card">
-      <h2 style="margin:0 0 12px;font-size:17px;">Live API Generator</h2>
+      <h2 style="margin:0 0 14px;font-size:18px;font-weight:700;">Live API Generator</h2>
       <div class="try-row">
-        <input id="urlInput" type="url" placeholder="https://www.amazon.in/s?k=tshirt or https://www.google.com/maps/..." />
-        <input id="goalInput" type="text" placeholder="Optional label (e.g. full site json)" style="max-width:220px;" />
+        <input id="urlInput" type="url" placeholder="https://example.com or https://www.amazon.in/s?k=tshirt" />
+        <input id="goalInput" type="text" placeholder="Optional label (e.g. products, articles)" style="max-width:230px;" />
         <button id="genBtn" class="btn">Generate Live API</button>
       </div>
-      <div style="margin-top:10px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--muted);">
+      <div class="options-bar">
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
           <input id="renderJsCheck" type="checkbox" checked />
-          <span>Auto JS Render (Amazon / Google Maps / React / SPA)</span>
+          <span>Auto JS Render (Local Server / SPA)</span>
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
-          <span>Max Pages (Pagination):</span>
-          <select id="maxPagesSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;">
+          <span>Max Pages:</span>
+          <select id="maxPagesSelect" style="padding:5px 10px;font-size:13px;">
             <option value="1">1 Page</option>
             <option value="3" selected>3 Pages</option>
             <option value="5">5 Pages</option>
@@ -142,17 +169,20 @@
           </select>
         </label>
       </div>
-      <div id="errBox" class="hidden" style="color:#fca5a5;margin-top:10px;font-size:13px;"></div>
+
+      <div id="errBox" class="err-box hidden"></div>
 
       <div id="resultBox" class="hidden">
         <div class="endpoint-bar">
           <div>
-            <div style="font-size:11px;color:var(--muted);text-transform:uppercase;">Postman / Live GET URL (Valid 7 Days)</div>
+            <div style="font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:600;">
+              Postman / Live GET URL (Valid 7 Days)
+            </div>
             <code id="liveUrl"></code>
           </div>
           <div style="display:flex;gap:8px;">
-            <button id="copyUrlBtn" class="btn btn-ghost" style="padding:6px 12px;font-size:12.5px;">Copy URL</button>
-            <a id="openUrlBtn" href="#" target="_blank" class="btn" style="padding:6px 12px;font-size:12.5px;">Open JSON</a>
+            <button id="copyUrlBtn" class="btn btn-ghost" style="padding:7px 14px;font-size:12.5px;">Copy URL</button>
+            <a id="openUrlBtn" href="#" target="_blank" class="btn" style="padding:7px 14px;font-size:12.5px;">Open JSON</a>
           </div>
         </div>
         <pre id="jsonPreview"></pre>
@@ -166,56 +196,13 @@
       </div>
       <div class="card feature">
         <h3>7-Day Admin Dashboard</h3>
-        <p>View all generated APIs, hit counts, and remaining retention time on the <a href="/admin" style="color:#ff6cb2;">Admin Dashboard</a>. Expired URLs auto-delete after 7 days.</p>
+        <p>Manage your generated APIs, hit counts, and custom domain settings on the <a href="/admin" style="color:var(--accent);font-weight:600;">Admin Dashboard</a>.</p>
       </div>
       <div class="card feature">
-        <h3>Works on All Browsers</h3>
-        <p>Compatible with Chrome, Edge, Brave, Opera, and Firefox via Manifest V3 cross-browser support.</p>
+        <h3>Complete Structured JSON</h3>
+        <p>Extracts metadata, JSON-LD, products, places, tables, links, images, and discovered backend APIs in one format.</p>
       </div>
     </div>
-
-    <section class="card">
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
-        <div>
-          <h2 style="margin:0;font-size:17px;">1-Click Zero-Install Bookmarklet (Bina Extension Install Kiye)</h2>
-          <p style="margin:3px 0 0;color:var(--muted);font-size:13px;">Is button ko apne browser ke Bookmarks Bar par drag karein. Kisi bhi website (Amazon, Maps) par jaakar is bookmark par click karein — turant API ban jayegi!</p>
-        </div>
-        <a id="bookmarkletLink" class="btn" href="javascript:(function(){var u=encodeURIComponent(location.href);window.open('http://127.0.0.1:8787/?auto_url='+u,'_blank');})();">Extract JSON API (Drag to Bookmarks)</a>
-      </div>
-    </section>
-
-    <section class="card">
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
-        <div>
-          <h2 style="margin:0;font-size:17px;">Install Browser Extension (Zip Kaise Use Karein?)</h2>
-          <p style="margin:3px 0 0;color:var(--muted);font-size:13px;">Security ke karan browsers website se direct auto-install allow nahi karte (direct 1-click "Add to Chrome" ke liye Chrome Web Store / Edge Add-ons par publish karna hota hai). Local ya external use ke liye .zip extract karke load karein:</p>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="copyExtPathBtn" class="btn btn-ghost" style="font-size:12.5px;">Copy Folder Path</button>
-          <a href="/download/extension" class="btn">Download Extension (.zip)</a>
-        </div>
-      </div>
-      <div class="tabs">
-        <button class="tab-btn active" data-browser="chromium">Chrome / Edge / Brave / Opera</button>
-        <button class="tab-btn" data-browser="firefox">Firefox</button>
-      </div>
-      <div id="inst-chromium">
-        <ol>
-          <li><strong>Step 1 (Extract Zip):</strong> Download ki gayi <code>snapapi-browser-extension.zip</code> par right-click karke <strong>Extract All...</strong> karein (ya apne PC par direct folder <code>E:\it_work\exe\rae-extension</code> use karein).</li>
-          <li><strong>Step 2 (Extensions Page):</strong> Browser me new tab kholkar type karein: <code>chrome://extensions</code> (Edge me <code>edge://extensions</code>, Brave me <code>brave://extensions</code>).</li>
-          <li><strong>Step 3 (Developer Mode):</strong> Top-right corner par <strong>Developer mode</strong> toggle ko <strong>ON</strong> karein.</li>
-          <li><strong>Step 4 (Load Unpacked):</strong> Top-left par <strong>Load unpacked</strong> button dabayein aur extracted folder select karein (jisme <code>manifest.json</code> hai).</li>
-          <li><strong>Step 5 (Use):</strong> Toolbar me extension pin karein, kisi bhi website (Amazon, Maps, etc.) par jaakar <strong>Current Tab</strong> &rarr; <strong>Generate API &amp; Extract JSON</strong> dabayein!</li>
-        </ol>
-      </div>
-      <div id="inst-firefox" class="hidden">
-        <ol>
-          <li><strong>Step 1:</strong> <code>snapapi-browser-extension.zip</code> ko extract karein.</li>
-          <li><strong>Step 2:</strong> Firefox me <code>about:debugging#/runtime/this-firefox</code> open karein.</li>
-          <li><strong>Step 3:</strong> <strong>Load Temporary Add-on...</strong> par click karke extracted folder me se <code>manifest.json</code> select karein.</li>
-        </ol>
-      </div>
-    </section>
   </div>
 
   <script>
@@ -228,16 +215,6 @@
     const jsonPreview = document.getElementById("jsonPreview");
     const copyUrlBtn = document.getElementById("copyUrlBtn");
     const openUrlBtn = document.getElementById("openUrlBtn");
-
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        const target = btn.dataset.browser;
-        document.getElementById("inst-chromium").classList.toggle("hidden", target !== "chromium");
-        document.getElementById("inst-firefox").classList.toggle("hidden", target !== "firefox");
-      });
-    });
 
     function getWebOwnerId() {
       let oid = localStorage.getItem("rae_owner_id");
@@ -303,14 +280,6 @@
       setTimeout(() => (copyUrlBtn.textContent = "Copy URL"), 1200);
     });
 
-    const copyExtPathBtn = document.getElementById("copyExtPathBtn");
-    copyExtPathBtn.addEventListener("click", async () => {
-      await navigator.clipboard.writeText("E:\\it_work\\exe\\rae-extension");
-      copyExtPathBtn.textContent = "Path Copied!";
-      setTimeout(() => (copyExtPathBtn.textContent = "Copy Folder Path"), 1500);
-    });
-
-    // Auto-generate when opened via the 1-Click Bookmarklet (?auto_url=...)
     const params = new URLSearchParams(window.location.search);
     const autoUrl = params.get("auto_url");
     if (autoUrl) {
@@ -325,17 +294,14 @@
         const t = await tRes.json();
         const cfg = await cRes.json();
         if (cfg.public_domain) {
-          el.innerHTML = `Branded Live URL: <code style="color:#7dd3fc;">${cfg.public_domain}/v1/...</code>`;
+          el.innerHTML = `Live Endpoint: <code>${cfg.public_domain}/v1/...</code>`;
         } else if (t.public_url) {
-          el.innerHTML = `Live Public URL: <code style="color:#7dd3fc;">${t.public_url}/v1/...</code>`;
-        } else if (t.status === "starting") {
-          el.textContent = "Starting Live Public HTTPS Tunnel...";
-          setTimeout(refreshTunnelStatus, 2000);
+          el.innerHTML = `Live Public URL: <code>${t.public_url}/v1/...</code>`;
         } else {
-          el.textContent = "Local Mode (http://snapapi.localhost:8787/v1/...)";
+          el.innerHTML = `API Ready: <code>${window.location.origin}/v1/...</code>`;
         }
       } catch {
-        el.textContent = "Local Mode";
+        el.textContent = "API Ready";
       }
     }
     refreshTunnelStatus();
