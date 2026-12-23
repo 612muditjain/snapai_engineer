@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import re
 import sys
@@ -13,6 +14,8 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
+
+HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -561,7 +564,7 @@ async def extract_website_json(
     """Fetch a website (with Playwright JS rendering, deep scroll, & pagination) and return full JSON."""
     normalized = normalize_url(url)
     parsed = urlparse(normalized)
-    use_browser = render_js if render_js is not None else _should_use_browser(normalized)
+    use_browser = (render_js if render_js is not None else _should_use_browser(normalized)) and HAS_PLAYWRIGHT
 
     if not use_browser:
         try:
@@ -604,11 +607,11 @@ async def extract_website_json(
                 include_links=include_links,
                 include_images=include_images,
             )
-            if len(parsed_payload["content"].get("full_text", "")) >= 300:
+            if len(parsed_payload["content"].get("full_text", "")) >= 300 or not HAS_PLAYWRIGHT:
                 parsed_payload["pages_scraped"] = 1
                 return parsed_payload
         except Exception:
-            if render_js is False:
+            if render_js is False or not HAS_PLAYWRIGHT:
                 raise
 
     pages_html, final_url, status_code, intercepted_apis = await _render_with_playwright(

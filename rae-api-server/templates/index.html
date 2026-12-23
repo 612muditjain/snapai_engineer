@@ -276,7 +276,13 @@
             owner_id: oid,
           }),
         });
-        const data = await res.json();
+        const rawText = await res.text();
+        let data;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          throw new Error(rawText || `Server error (${res.status})`);
+        }
         if (!res.ok) throw new Error(data.detail || "Failed to generate API");
         liveUrl.textContent = data.api_endpoint;
         openUrlBtn.href = data.api_endpoint;

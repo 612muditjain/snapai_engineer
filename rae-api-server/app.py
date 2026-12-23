@@ -430,6 +430,22 @@ async def generate_api(payload: GenerateRequest, request: Request) -> dict[str, 
             }
         else:
             raise HTTPException(status_code=502, detail=f"Failed to fetch URL: {exc}") from exc
+    except Exception as exc:
+        if payload.client_capture:
+            extracted = {
+                "url": normalized_url,
+                "domain": urlparse(normalized_url).netloc,
+                "fetched_at": _utcnow().isoformat(),
+                "status_code": 200,
+                "content_type": "text/html (extension-capture)",
+                "is_direct_json": False,
+                "metadata": payload.client_capture.get("metadata", {}),
+                "structured_data": payload.client_capture.get("structured_data", {}),
+                "content": payload.client_capture.get("content", {}),
+                "discovered_apis": payload.client_capture.get("discovered_apis", []),
+            }
+        else:
+            raise HTTPException(status_code=500, detail=f"Extraction failed: {exc}") from exc
 
     if payload.client_capture:
         ext_apis = payload.client_capture.get("discovered_apis") or []
