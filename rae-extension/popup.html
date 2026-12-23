@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SnapAPI</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>SnapAPI</h1>
+          <p class="subtitle">Website URL &rarr; Live JSON API</p>
+        </div>
+      </div>
+      <span id="serverBadge" class="badge badge-checking">Checking...</span>
+    </header>
+
+    <div class="quick-nav">
+      <a href="http://127.0.0.1:8787/" target="_blank" class="nav-pill">Landing Page</a>
+      <a id="adminDashLink" href="http://127.0.0.1:8787/admin" target="_blank" class="nav-pill">Admin Dashboard (7d)</a>
+      <a href="http://127.0.0.1:8787/docs" target="_blank" class="nav-pill">API Docs</a>
+    </div>
+
+    <section class="card form-card">
+      <label class="label" for="urlInput">Website URL</label>
+      <div class="input-row">
+        <input
+          id="urlInput"
+          type="url"
+          placeholder="https://example.com"
+          autocomplete="off"
+        />
+        <button id="useTabBtn" class="btn btn-secondary" title="Fill active tab URL">
+          Current Tab
+        </button>
+      </div>
+
+      <label class="label" for="goalInput">Goal / Label (optional)</label>
+      <input
+        id="goalInput"
+        type="text"
+        placeholder="e.g. fetch all products, jobs, or full page JSON"
+        autocomplete="off"
+      />
+
+      <div class="options-row">
+        <label class="checkbox">
+          <input id="includeLinks" type="checkbox" checked />
+          <span>Links</span>
+        </label>
+        <label class="checkbox">
+          <input id="includeImages" type="checkbox" checked />
+          <span>Images</span>
+        </label>
+        <label class="checkbox">
+          <input id="captureLiveDom" type="checkbox" checked />
+          <span>Live Tab</span>
+        </label>
+        <label class="checkbox" style="margin-left:auto;">
+          <span>Pages:</span>
+          <select id="maxPagesSelect" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:2px 5px;font-size:11.5px;">
+            <option value="1">1</option>
+            <option value="3" selected>3</option>
+            <option value="5">5</option>
+            <option value="10">10</option>
+          </select>
+        </label>
+      </div>
+
+      <button id="generateBtn" class="btn btn-primary">
+        Generate API &amp; Extract JSON
+      </button>
+    </section>
+
+    <div id="statusBox" class="status hidden"></div>
+
+    <section id="resultSection" class="card hidden">
+      <div class="tabs">
+        <button class="tab active" data-tab="endpoint">API Endpoint</button>
+        <button class="tab" data-tab="json">JSON Data</button>
+        <button class="tab" data-tab="clients">Client Code</button>
+        <button class="tab" data-tab="saved">Saved APIs</button>
+      </div>
+
+      <div id="tab-endpoint" class="tab-panel active">
+        <div class="endpoint-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+            <span class="label" style="margin:0;">Postman / Live GET Endpoint</span>
+            <span class="expiry-tag">Auto-deletes in 7 days</span>
+          </div>
+          <div class="copy-row">
+            <code id="apiEndpointText">-</code>
+            <button id="copyEndpointBtn" class="btn btn-small">Copy</button>
+            <button id="openEndpointBtn" class="btn btn-small btn-secondary">Open</button>
+          </div>
+        </div>
+        <div id="summaryGrid" class="summary-grid"></div>
+      </div>
+
+      <div id="tab-json" class="tab-panel">
+        <div class="toolbar">
+          <span id="jsonSizeLabel" class="muted">0 KB</span>
+          <div class="toolbar-actions">
+            <button id="copyJsonBtn" class="btn btn-small">Copy JSON</button>
+            <button id="downloadJsonBtn" class="btn btn-small btn-secondary">Download .json</button>
+          </div>
+        </div>
+        <pre id="jsonOutput" class="code-box"></pre>
+      </div>
+
+      <div id="tab-clients" class="tab-panel">
+        <div class="toolbar">
+          <div class="lang-pills">
+            <button class="pill active" data-lang="python">Python</button>
+            <button class="pill" data-lang="javascript">JavaScript</button>
+            <button class="pill" data-lang="curl">cURL</button>
+          </div>
+          <button id="copyClientBtn" class="btn btn-small">Copy Code</button>
+        </div>
+        <pre id="clientCodeOutput" class="code-box"></pre>
+      </div>
+
+      <div id="tab-saved" class="tab-panel">
+        <div id="savedList" class="saved-list"></div>
+      </div>
+    </section>
+
+    <section id="savedStandaloneSection" class="card">
+      <div class="toolbar">
+        <span class="label" style="margin:0;">Saved Site APIs</span>
+        <button id="refreshSavedBtn" class="btn btn-small btn-secondary">Refresh</button>
+      </div>
+      <div id="savedListStandalone" class="saved-list">
+        <p class="muted">No saved APIs yet.</p>
+      </div>
+    </section>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

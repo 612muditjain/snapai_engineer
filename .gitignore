@@ -1,0 +1,14 @@
+# Virtual environments & Python cache
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller build artifacts & large binaries
+rae-api-server/build/
+rae-api-server/dist/
+rae-api-server/*.spec
+rae-api-server/bin/
+
+# Local runtime data & config
+rae-api-server/data/

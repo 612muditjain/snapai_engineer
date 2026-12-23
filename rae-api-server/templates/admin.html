@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin Dashboard — SnapAPI</title>
+  <style>
+    :root {
+      --bg: #0b0d13;
+      --surface: #141824;
+      --surface-2: #1b2030;
+      --border: #272d40;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #e50d75;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .container { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap; margin-bottom: 22px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
+    .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 13px;
+      font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none;
+      color: var(--text); background: var(--surface);
+    }
+    .btn:hover { background: var(--surface-2); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-danger { color: #fca5a5; border-color: rgba(239,68,68,0.35); }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px; margin-bottom: 20px;
+    }
+    .stat-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px;
+    }
+    .stat-val { font-size: 26px; font-weight: 700; }
+    .stat-lbl { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px; margin-bottom: 18px;
+    }
+    .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+    input[type="text"], input[type="url"] {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      color: var(--text); padding: 9px 12px; font-size: 13.5px; outline: none; min-width: 240px;
+    }
+    input:focus { border-color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.4px; }
+    code { color: #7dd3fc; font-family: Consolas, monospace; font-size: 12px; }
+    .badge {
+      display: inline-block; padding: 3px 8px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600;
+      background: rgba(245, 158, 11, 0.14); color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.3);
+    }
+    .modal {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72);
+      display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 50;
+    }
+    .modal.hidden { display: none; }
+    .modal-body {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      width: min(860px, 100%); max-height: 85vh; display: flex; flex-direction: column; padding: 16px;
+    }
+    pre {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow: auto; flex: 1; font-size: 12px; color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div class="brand"><span class="dot"></span> SnapAPI &mdash; 7-Day API Manager <span id="adminTunnelBadge" class="badge" style="margin-left:8px;">Checking Live URL...</span></div>
+      <div class="actions">
+        <a href="/" class="btn">Landing Page</a>
+        <a href="/docs" class="btn">API Docs</a>
+        <a href="/download/extension" class="btn btn-primary">Download Extension</a>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat-card">
+        <div id="statCount" class="stat-val">0</div>
+        <div class="stat-lbl">Active Saved APIs</div>
+      </div>
+      <div class="stat-card">
+        <div id="statHits" class="stat-val">0</div>
+        <div class="stat-lbl">Total Postman / API Hits</div>
+      </div>
+      <div class="stat-card">
+        <div id="statRetention" class="stat-val">7 Days</div>
+        <div class="stat-lbl">Auto-Delete Retention</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar" style="margin-bottom:8px;">
+        <strong>Custom Branded Domain (Optional &mdash; Apna Product Domain Lagayein)</strong>
+        <span style="font-size:12px;color:var(--muted);">e.g. <code>https://api.snapapi.in</code> (Cloudflare Named Tunnel ya VPS)</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input id="customDomainInput" type="url" placeholder="https://api.snapapi.in" style="flex:1;min-width:220px;" />
+        <input id="tunnelTokenInput" type="text" placeholder="Optional Cloudflare Tunnel Token" style="flex:1;min-width:220px;" />
+        <button id="saveDomainBtn" class="btn btn-primary">Save Domain</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;flex:1;">
+          <input id="newUrlInput" type="url" placeholder="Add new website URL (https://...)" style="flex:1;" />
+          <button id="addUrlBtn" class="btn btn-primary">Generate API</button>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <input id="searchInput" type="text" placeholder="Filter by URL or site_id..." />
+          <button id="refreshBtn" class="btn">Refresh</button>
+        </div>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Website URL</th>
+              <th>Live Postman API URL</th>
+              <th>Hits</th>
+              <th>Auto-Delete In</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="sitesTable">
+            <tr><td colspan="5" style="color:var(--muted);">Loading saved APIs...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div id="jsonModal" class="modal hidden">
+    <div class="modal-body">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <strong id="modalTitle">JSON Preview</strong>
+        <button id="closeModalBtn" class="btn">Close</button>
+      </div>
+      <pre id="modalPre"></pre>
+    </div>
+  </div>
+
+  <script>
+    const sitesTable = document.getElementById("sitesTable");
+    const searchInput = document.getElementById("searchInput");
+    const statCount = document.getElementById("statCount");
+    const statHits = document.getElementById("statHits");
+    const statRetention = document.getElementById("statRetention");
+    const newUrlInput = document.getElementById("newUrlInput");
+    const addUrlBtn = document.getElementById("addUrlBtn");
+    const refreshBtn = document.getElementById("refreshBtn");
+    const jsonModal = document.getElementById("jsonModal");
+    const modalTitle = document.getElementById("modalTitle");
+    const modalPre = document.getElementById("modalPre");
+    const closeModalBtn = document.getElementById("closeModalBtn");
+
+    let allSites = [];
+
+    function getAdminOwnerId() {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get("owner_id");
+      if (fromUrl) {
+        localStorage.setItem("rae_owner_id", fromUrl);
+        return fromUrl;
+      }
+      let oid = localStorage.getItem("rae_owner_id");
+      if (!oid) {
+        oid = "web-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+        localStorage.setItem("rae_owner_id", oid);
+      }
+      return oid;
+    }
+
+    function renderTable() {
+      const q = searchInput.value.trim().toLowerCase();
+      const filtered = allSites.filter(
+        (s) => !q || (s.url || "").toLowerCase().includes(q) || (s.site_id || "").toLowerCase().includes(q)
+      );
+      if (!filtered.length) {
+        sitesTable.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">No saved APIs found.</td></tr>';
+        return;
+      }
+      sitesTable.innerHTML = filtered
+        .map(
+          (s) => `
+        <tr>
+          <td>
+            <div style="font-weight:600;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${s.url}">${s.url}</div>
+            <div style="font-size:11px;color:var(--muted);">${s.site_id}</div>
+          </td>
+          <td><code>${s.api_endpoint}</code></td>
+          <td><strong>${s.hits ?? 0}</strong></td>
+          <td><span class="badge">${s.expires_in || "7d"}</span></td>
+          <td style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn copy-btn" data-url="${s.api_endpoint}">Copy URL</button>
+            <button class="btn view-btn" data-id="${s.site_id}">JSON</button>
+            <button class="btn ref-btn" data-id="${s.site_id}">Re-Fetch</button>
+            <button class="btn btn-danger del-btn" data-id="${s.site_id}">Delete</button>
+          </td>
+        </tr>`
+        )
+        .join("");
+
+      document.querySelectorAll(".copy-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          await navigator.clipboard.writeText(b.dataset.url);
+          b.textContent = "Copied!";
+          setTimeout(() => (b.textContent = "Copy URL"), 1000);
+        });
+      });
+
+      document.querySelectorAll(".view-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const res = await fetch(`/api/sites/${b.dataset.id}`);
+          const data = await res.json();
+          modalTitle.textContent = b.dataset.id;
+          modalPre.textContent = JSON.stringify(data, null, 2);
+          jsonModal.classList.remove("hidden");
+          loadSites();
+        });
+      });
+
+      document.querySelectorAll(".ref-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          b.textContent = "...";
+          await fetch(`/api/sites/${b.dataset.id}?refresh=true`);
+          loadSites();
+        });
+      });
+
+      document.querySelectorAll(".del-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          await fetch(`/api/sites/${b.dataset.id}`, {
+            method: "DELETE",
+            headers: { "X-Owner-Id": getAdminOwnerId() },
+          });
+          loadSites();
+        });
+      });
+    }
+
+    async function loadSites() {
+      const res = await fetch("/api/sites", {
+        headers: { "X-Owner-Id": getAdminOwnerId() },
+      });
+      const payload = await res.json();
+      allSites = payload.sites || [];
+      statCount.textContent = payload.count ?? allSites.length;
+      statHits.textContent = payload.total_hits ?? 0;
+      statRetention.textContent = `${payload.retention_days ?? 7} Days`;
+      const badge = document.getElementById("adminTunnelBadge");
+      if (payload.tunnel?.public_url) {
+        badge.textContent = `Live: ${payload.tunnel.public_url}`;
+      } else {
+        badge.textContent = "Local: http://127.0.0.1:8787";
+      }
+      renderTable();
+    }
+
+    addUrlBtn.addEventListener("click", async () => {
+      const url = newUrlInput.value.trim();
+      if (!url) return;
+      addUrlBtn.disabled = true;
+      addUrlBtn.textContent = "Generating...";
+      try {
+        const oid = getAdminOwnerId();
+        await fetch("/api/generate", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Owner-Id": oid,
+          },
+          body: JSON.stringify({ url, owner_id: oid }),
+        });
+        newUrlInput.value = "";
+        await loadSites();
+      } finally {
+        addUrlBtn.disabled = false;
+        addUrlBtn.textContent = "Generate API";
+      }
+    });
+
+    async function loadConfig() {
+      try {
+        const res = await fetch("/api/config");
+        const cfg = await res.json();
+        document.getElementById("customDomainInput").value = cfg.public_domain || "";
+      } catch {}
+    }
+
+    document.getElementById("saveDomainBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("saveDomainBtn");
+      btn.disabled = true;
+      btn.textContent = "Saving...";
+      try {
+        await fetch("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            public_domain: document.getElementById("customDomainInput").value.trim(),
+            tunnel_token: document.getElementById("tunnelTokenInput").value.trim(),
+          }),
+        });
+        await loadSites();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Save Domain";
+      }
+    });
+
+    searchInput.addEventListener("input", renderTable);
+    refreshBtn.addEventListener("click", loadSites);
+    closeModalBtn.addEventListener("click", () => jsonModal.classList.add("hidden"));
+    loadConfig();
+    loadSites();
+  </script>
+</body>
+</html>

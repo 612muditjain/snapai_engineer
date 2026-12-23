@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "SnapAPI — Website to Live JSON API",
+  "version": "1.2.0",
+  "description": "SnapAPI: Enter any website URL to generate a live Postman-ready JSON API endpoint (7-day retention).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "snapapi-extension@snapapi.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8787/*",
+    "http://localhost:8787/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SnapAPI",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
