@@ -1,0 +1,2872 @@
+"""Tests for the full-screen session: tool events to ledger entries, follow-ups, transcript capture, the bar."""
+
+import asyncio
+import io
+import secrets
+import threading
+from concurrent.futures import Future
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, call, patch
+
+import pytest
+from prompt_toolkit.data_structures import Point
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+from rich.console import Console
+
+from reverse_api import capture, context, engineering, model_choices
+from reverse_api.codex_engineer import CodexModel
+from reverse_api.repl import bridge as bridge_mod
+from reverse_api.repl.bridge import Bridge, LedgerUI, describe, short_name
+from reverse_api.repl.transcript import Raw, Selection, Transcript, TranscriptControl, TranscriptWriter, highlight, raw_lines, selected_text, text_of
+from reverse_api.repl.view import LedgerView, SessionState, default_effort, first_definition, model_label, terminal_safe
+
+
+def plain(transcript: Transcript) -> str:
+    return "\n".join("".join(frag[1] for frag in line) for line in transcript.lines())
+
+
+@pytest.fixture
+def session():
+    st = SessionState(model="claude-sonnet-5-5")
+    t = Transcript(on_link=lambda _: None)
+    view = LedgerView(st, t)
+    b = Bridge(view, invalidate=lambda: None, ask_user=lambda spec: Future())
+    return st, t, view, b
+
+
+@pytest.fixture
+def app_session(monkeypatch):
+    """A Session on a fake config and history, so commands run without touching ~/.reverse-api."""
+    from reverse_api.repl.app import Session
+
+    config = MagicMock()
+    config.get.side_effect = lambda key, default=None: default
+    history = MagicMock()
+    monkeypatch.setattr(context, "config_manager", config)
+    monkeypatch.setattr(context, "session_manager", history)
+    monkeypatch.setattr(model_choices, "default_model_for_configured_sdk", lambda sdk: "claude-sonnet-5-5")
+    return Session(), history
+
+
+def pick(st: SessionState, value: str | None) -> None:
+    p, st.picker = st.picker, None
+    assert p is not None
+    p.on_pick(value)
+
+
+class TestDescribe:
+    def test_mcp_prefix_is_dropped(self):
+        assert short_name("mcp__chrome-devtools__navigate_page") == "navigate_page"
+        assert short_name("Bash") == "Bash"
+
+    def test_browser_and_file_tools(self):
+        assert describe("navigate_page", {"url": "https://jobs.ashbyhq.com/openai"})[:3] == ("navigate", "https://jobs.ashbyhq.com/openai", "read")
+        assert describe("list_network_requests", {"resourceTypes": ["fetch", "xhr"]})[:2] == ("network", "fetch, xhr")
+        assert describe("Write", {"file_path": "/tmp/x/api_client.py"})[:3] == ("write", "api_client.py", "write")
+        assert describe("Bash", {"command": "python api_client.py"})[:3] == ("run", "python api_client.py", "run")
+
+    def test_plumbing_tools_are_hidden(self):
+        assert describe("ToolSearch", {"query": "select:x"}) is None
+        assert describe("AskUserQuestion", {}) is None
+
+    def test_other_sdks_names_read_as_claude_codes(self):
+        assert short_name("playwright-ses_43d6fa4a1ffe79iFCdR35sKO3F_browser_navigate") == "browser_navigate"
+        assert short_name("chrome-devtools-browser_snapshot") == "browser_snapshot"
+        assert describe(short_name("bash"), {"command": "ls"})[:2] == ("run", "ls")
+        assert describe(short_name("read"), {"filePath": "/runs/har/x/recording.har"})[:2] == ("read", "recording.har")
+        assert describe(short_name("create"), {"path": "/x/api_client.py", "file_text": "x = 1"})[:2] == ("write", "api_client.py")
+        assert describe(short_name("glob"), {"globPattern": "**/*.py"})[:2] == ("search", "**/*.py")
+        assert describe(short_name("Agent"), {"description": "Extract HAR API endpoints"})[:2] == ("subagent", "Extract HAR API endpoints")
+        assert describe("mcp", {"providerIdentifier": "playwright", "toolName": "browser_navigate", "args": {"url": "https://a.dev"}})[:2] == (
+            "navigate",
+            "https://a.dev",
+        )
+        patch_text = "*** Begin Patch\n*** Add File: /x/api_client.py\n+a\n*** Update File: /x/README.md\n*** End Patch"
+        assert describe("apply_patch", {"patchText": patch_text})[:2] == ("edit", "api_client.py +1")
+        for todo_tool in ("TodoWrite", "todowrite", "todo_write", "write_todos", "update_todos", "updateTodos"):
+            assert describe(short_name(todo_tool), {"todos": []}) is None, "a todo list shows as the plan"
+
+    def test_playwright_runs_code_under_both_its_names(self):
+        for name in ("browser_run_code", "browser_run_code_unsafe"):
+            assert describe(name, {"code": "async (page) => page.title()"})[:2] == ("script", "async (page) => page.title()")
+
+    def test_a_tool_without_wording_shows_its_name_and_main_argument_never_json(self):
+        from reverse_api.repl.view import VERB_COL
+
+        assert describe("readLints", {"paths": ["/x/api_client.py"]})[:2] == ("lint", "api_client.py")
+        verb, target = describe("get_console_message", {"msgid": 3})[:2]
+        assert (verb, target) == ("get", "console message · 3")
+        verb, target = describe("someVeryLongToolName", {"options": {"deep": True}})[:2]
+        assert len(verb) <= VERB_COL and "{" not in target
+
+
+class TestLedgerUI:
+    def test_a_todo_tool_shows_its_plan_once_before_the_next_step(self, session):
+        st, t, _view, b = session
+        ui = LedgerUI(b)
+        todos = [{"content": "Find the API", "status": "inProgress", "activeForm": "Finding the API"}]
+        ui.tool_start("updateTodos", {"todos": todos})
+        ui.todo_updated(todos)  # Cursor reports its todo tool's list again
+        ui.tool_start("Bash", {"command": "ls"})
+        text = plain(t)
+        assert text.count("Finding the API") == 1 and "› Finding the API" in text and "updateTodos" not in text
+        assert text.index("Finding the API") < text.index("01  run") and st.step == 1
+
+    def test_each_sdks_todo_list_shows_as_the_plan(self, session):
+        _st, t, view, b = session
+        lists = {
+            "TodoWrite": {"todos": [{"content": "Find the API", "status": "completed", "activeForm": "Finding the API"}]},
+            "todowrite": {"todos": [{"id": "1", "content": "Find the API", "status": "completed", "priority": "high"}]},
+            "write_todos": {"todos": [{"description": "Find the API", "status": "done"}]},
+            "todo_write": {"todos": [{"content": "Find the API", "status": "completed"}]},
+            "update_todos": {"todos": [{"content": "Find the API", "status": "completed"}]},
+            "update_plan": {"plan": [{"step": "Find the API", "status": "completed"}], "explanation": "first"},
+        }
+        for name, args in lists.items():
+            t.clear()
+            ui = LedgerUI(b)
+            b.reset_plan()
+            ui.tool_start(name, args)
+            ui.thinking("next")
+            view.flush_live()
+            assert "✓ Find the API" in plain(t), name
+
+    def test_claude_codes_task_tools_build_one_plan_per_batch(self, session):
+        st, t, view, b = session
+        ui = LedgerUI(b)
+        for n, subject in ((1, "Find the API"), (2, "Write the client")):
+            ui.tool_start("TaskCreate", {"subject": subject, "description": subject.lower()})
+            ui.tool_result("TaskCreate", False, f"Task #{n} created successfully: {subject}")
+        ui.tool_start("TaskUpdate", {"taskId": "1", "status": "in_progress", "activeForm": "Finding the API"})
+        ui.tool_result("TaskUpdate", False, "Updated task #1 status")
+        ui.thinking("The jobs come from GraphQL.")
+        view.flush_live()
+        first = plain(t)
+        assert first.count("Write the client") == 1 and "› Finding the API" in first and "○ Write the client" in first
+        ui.tool_start("TaskUpdate", {"taskId": "1", "status": "completed"})
+        ui.tool_start("TaskUpdate", {"taskId": "2", "status": "in_progress"})
+        ui.tool_start("Bash", {"command": "python api_client.py"})
+        view.flush_live()
+        text = plain(t)
+        assert "✓ Find the API" in text and "› Write the client" in text and text.count("Write the client") == 2
+        assert "Task #1 created" not in text and "Updated task" not in text and st.step == 1
+
+    def test_a_failed_task_create_shifts_no_id(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        ui.tool_start("TaskCreate", {"subject": "Find the API"})
+        ui.tool_result("TaskCreate", True, "InputValidationError: description is required")
+        for n, subject in ((1, "Find the API"), (2, "Write the client")):
+            ui.tool_start("TaskCreate", {"subject": subject, "description": subject})
+            ui.tool_result("TaskCreate", False, f"Task #{n} created successfully: {subject}")
+        ui.tool_start("TaskUpdate", {"taskId": "2", "status": "in_progress"})
+        ui.thinking("writing it")
+        view.flush_live()
+        text = plain(t)
+        assert text.count("Find the API") == 1 and "○ Find the API" in text and "› Write the client" in text
+
+    def test_a_failed_task_update_takes_back_its_change(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        ui.tool_start("TaskCreate", {"subject": "Find the API", "description": "x"})
+        ui.tool_result("TaskCreate", False, "Task #1 created successfully: Find the API")
+        ui.tool_start("TaskUpdate", {"taskId": "1", "status": "completed"})
+        ui.tool_result("TaskUpdate", True, "Task #1 is blocked by #2")
+        ui.thinking("still on it")
+        view.flush_live()
+        assert "○ Find the API" in plain(t) and "✓ Find the API" not in plain(t)
+
+    def test_a_replay_matches_task_results_by_their_logged_call_ids(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "a1", "prompt": "q", "sdk_session": {"id": "s"}}
+
+        def call(kind: str, content: dict[str, Any]) -> dict[str, Any]:
+            return {"type": kind, "content": content, "timestamp": "2026-11-01T19:00:00"}
+
+        log = [
+            call("tool_start", {"name": "TaskCreate", "input": {"subject": "Find the API"}, "call_id": "c1"}),
+            call("tool_start", {"name": "TaskCreate", "input": {"subject": "Write the client"}, "call_id": "c2"}),
+            call("tool_result", {"name": "TaskCreate", "is_error": False, "output": "Task #2 created successfully", "call_id": "c2"}),
+            call("tool_result", {"name": "TaskCreate", "is_error": False, "output": "Task #1 created successfully", "call_id": "c1"}),
+            call("tool_start", {"name": "TaskUpdate", "input": {"taskId": "1", "status": "completed"}, "call_id": "u1"}),
+            call("thinking", "next"),
+        ]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work"):
+            store.return_value.load.return_value = log
+            session.run_command("/resume a1")
+        text = plain(session.transcript)
+        assert "✓ Find the API" in text and "○ Write the client" in text
+
+    def test_task_results_out_of_order_find_their_own_call(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        for n, subject in ((1, "Find the API"), (2, "Write the client")):
+            ui.tool_start("TaskCreate", {"subject": subject, "description": "x"}, call_id=f"c{n}")
+        ui.tool_result("TaskCreate", False, "Task #2 created successfully: Write the client", call_id="c2")
+        ui.tool_result("TaskCreate", False, "Task #1 created successfully: Find the API", call_id="c1")
+        ui.tool_start("TaskUpdate", {"taskId": "1", "status": "completed"}, call_id="u1")
+        ui.tool_start("TaskUpdate", {"taskId": "2", "status": "in_progress"}, call_id="u2")
+        ui.tool_result("TaskUpdate", True, "Task #2 is blocked", call_id="u2")
+        ui.tool_result("TaskUpdate", False, "Updated task #1 status", call_id="u1")
+        ui.thinking("next")
+        view.flush_live()
+        text = plain(t)
+        assert "✓ Find the API" in text and "○ Write the client" in text
+
+    def test_a_task_list_catches_a_resumed_run_up(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        ui.tool_start("TaskList", {})
+        ui.tool_result("TaskList", False, "#3 [completed] Write docs\n#4 [pending] Ship")
+        ui.tool_start("TaskUpdate", {"taskId": "4", "status": "in_progress"})
+        ui.thinking("shipping")
+        view.flush_live()
+        text = plain(t)
+        assert "✓ Write docs" in text and "› Ship" in text
+
+    def test_steps_receipts_and_code(self, session, tmp_path):
+        st, t, _view, b = session
+        ui = LedgerUI(b)
+        ui.header("abc123", "prompt", model="claude-sonnet-5-5", mode="agent")
+        ui.tool_start("mcp__chrome-devtools__navigate_page", {"url": "https://jobs.ashbyhq.com/openai"})
+        ui.tool_result("mcp__chrome-devtools__navigate_page", output="Successfully navigated")
+        client = tmp_path / "api_client.py"
+        ui.tool_start("Write", {"file_path": str(client), "content": "import requests\n\n\ndef get_jobs():\n    return []\n"})
+        ui.tool_result("Write", output="File created successfully")
+        text = plain(t)
+        assert "run abc123 · agent" in text
+        assert "01  navigate" in text and "Successfully navigated" in text
+        assert "02  write" in text and "def get_jobs" in text
+        assert "File created successfully" not in text
+        assert st.host == "jobs.ashbyhq.com" and st.client_name == "api_client.py"
+        assert st.verb == "writing the client"
+
+    def test_agent_text_is_a_message_and_markup_is_literal(self, session):
+        _st, t, view, b = session
+        LedgerUI(b).thinking("The board uses /lst/<make>/<model> and [/x] in its URLs.")
+        view.flush_live()
+        assert "¶" in plain(t) and "/lst/<make>/<model>" in plain(t) and "[/x]" in plain(t)
+
+    def test_success_shows_the_card_once_usage_arrives(self, session, tmp_path):
+        st, t, _view, b = session
+        ui = LedgerUI(b)
+        ui.header("abc123", "prompt", model="claude-sonnet-5-5")
+        client = tmp_path / "api_client.py"
+        client.write_text("a\nb\nc\n", encoding="utf-8")
+        ui.tool_start("mcp__verification__report_client_verified", {"summary": "listed 12 jobs"})
+        ui.tool_result("mcp__verification__report_client_verified", output="Recorded")
+        ui.success(str(client))
+        assert "ready" not in plain(t)
+        ui.usage({"input_tokens": 1000, "output_tokens": 200, "estimated_cost_usd": 0.12})
+        text = plain(t)
+        assert "api_client.py ready" in text and "1.2k tokens · $0.12" in text and "sonnet 5.5" in text
+        assert st.cost == pytest.approx(0.12)
+
+    def test_no_card_until_the_agent_verified_the_client(self, session, tmp_path):
+        _st, t, _view, b = session
+        ui = LedgerUI(b)
+        ui.header("abc123", "prompt", model="claude-sonnet-5-5")
+        client = tmp_path / "api_client.py"
+        client.write_text("print('hi')\n", encoding="utf-8")
+        ui.success(str(client))
+        ui.usage({"input_tokens": 10, "output_tokens": 5, "estimated_cost_usd": 0.01})
+        assert "ready" not in plain(t)
+        ui.header("def456", "prompt", model="claude-sonnet-5-5")
+        ui.tool_start("mcp__verification__report_client_verified", {"summary": "ok"})
+        ui.success(str(tmp_path / "never_written.py"))
+        ui.usage({"input_tokens": 10, "output_tokens": 5, "estimated_cost_usd": 0.01})
+        assert "ready" not in plain(t), "a client path that does not exist gets no card"
+
+    def test_each_card_shows_its_own_run_cost_and_the_chip_the_session_spend(self, session, tmp_path):
+        st, t, view, b = session
+        ui = LedgerUI(b)
+        for run_id, cost in (("run1", 0.5), ("run2", 0.25)):
+            ui.header(run_id, "prompt", model="claude-sonnet-5-5")
+            client = tmp_path / f"{run_id}.py"
+            client.write_text("a\n", encoding="utf-8")
+            ui.tool_start("mcp__verification__report_client_verified", {"summary": "ok"})
+            ui.tool_result("mcp__verification__report_client_verified", output="Recorded")
+            ui.success(str(client))
+            ui.usage({"input_tokens": 1200, "output_tokens": 0, "estimated_cost_usd": cost})
+        text = plain(t)
+        assert "1.2k tokens · $0.50" in text and "1.2k tokens · $0.25" in text and "$0.75" not in text
+        assert "$0.75" in "".join(frag[1] for frag in view.status())
+
+    def test_verified_shows_where_the_files_are(self, session):
+        _st, t, _view, b = session
+        ui = LedgerUI(b)
+        ui.header("abc123", "prompt", model="claude-sonnet-5-5")
+        folder, copy = Path("/runs/abc123"), Path("/work/scripts/jobs")
+        ui.workspace(folder, copy)
+        for _ in range(2):
+            ui.tool_start("mcp__verification__report_client_verified", {"summary": "ok"})
+            ui.tool_result("mcp__verification__report_client_verified", output="Recorded")
+        text = plain(t)
+        assert text.count(f"└ in {folder.resolve()}") == 1 and text.count(f"└ copy {copy.resolve()}") == 1
+
+    def test_no_folders_without_a_confirmed_verification(self, session, tmp_path):
+        _st, t, _view, b = session
+        ui = LedgerUI(b)
+        ui.header("abc123", "prompt", model="claude-sonnet-5-5")
+        ui.workspace(tmp_path / "runs" / "abc123", None)
+        ui.tool_result("mcp__verification__report_client_verified", is_error=True, output="failed")
+        assert "└ in" not in plain(t)
+        ui.header("def456", "prompt", model="claude-sonnet-5-5")
+        ui.tool_result("mcp__verification__report_client_verified", output="Recorded")
+        assert "└ in" not in plain(t), "a new run forgets the last run's folder"
+
+    def test_the_status_row_shows_the_run_id(self, session):
+        _st, _t, view, b = session
+        assert "run " not in "".join(text for _, text in view.status())
+        LedgerUI(b).header("abc123", "prompt", model="claude-sonnet-5-5")
+        assert "run abc123" in "".join(text for _, text in view.status())
+
+    def test_a_run_id_that_does_not_fit_is_left_out(self, session, monkeypatch):
+        from reverse_api.repl import view as view_module
+
+        _st, _t, view, b = session
+        LedgerUI(b).header("abc123", "prompt", model="claude-sonnet-5-5")
+        monkeypatch.setattr(view_module, "width", lambda: 40)
+        assert "run abc123" not in "".join(text for _, text in view.status())
+
+    def test_folded_output_offers_ctrl_o(self, session):
+        st, _t, view, b = session
+        assert "expand" not in "".join(text for _, text in view.status())
+        LedgerUI(b).tool_result("Bash", output="\n".join(f"line {i}" for i in range(10)))
+        assert st.folded
+        assert "⌃o expand" in "".join(text for _, text in view.status())
+
+
+class TestFollowUps:
+    def test_queued_message_is_delivered_first(self, session):
+        st, t, _view, b = session
+        st.queue.append("add a department filter")
+        assert asyncio.run(b.follow_up()) == "add a department filter"
+        assert "add a department filter" in plain(t)
+        assert st.running and not st.waiting
+
+    def test_waits_for_the_input_bar_and_none_ends_the_run(self, session):
+        st, _t, _view, b = session
+
+        async def scenario():
+            waiter = asyncio.ensure_future(b.follow_up())
+            while not st.waiting:
+                await asyncio.sleep(0.01)
+            threading.Thread(target=lambda: b.follow_ups.put("more filters")).start()
+            first = await waiter
+            waiter = asyncio.ensure_future(b.follow_up())
+            while not st.waiting:
+                await asyncio.sleep(0.01)
+            b.follow_ups.put(None)
+            return first, await waiter
+
+        assert asyncio.run(scenario()) == ("more filters", None)
+        assert not st.waiting
+
+
+class TestTranscript:
+    def test_writer_turns_prints_into_lines(self):
+        seen: list[Raw] = []
+        writer = TranscriptWriter(seen.append)
+        writer.write("first line\nsecond")
+        writer.write(" line\n")
+        assert [line for raw in seen for line in raw.text.splitlines()] == ["first line", "second line"]
+        assert not writer.isatty()
+
+    def test_ansi_colors_survive(self):
+        raw = raw_lines("\x1b[38;2;255;61;139mpink\x1b[0m plain")
+        assert "".join(frag[1] for frag in raw.lines[0]) == "pink plain"
+        assert "ff3d8b" in raw.lines[0][0][0]
+
+    def test_width_change_rerenders(self, monkeypatch):
+        t = Transcript(on_link=lambda _: None)
+        t.add("word " * 30)
+        monkeypatch.setattr("reverse_api.repl.transcript.width", lambda: 60)
+        narrow = len(t.lines())
+        monkeypatch.setattr("reverse_api.repl.transcript.width", lambda: 200)
+        assert len(t.lines()) < narrow
+
+
+class TestViewHelpers:
+    def test_model_labels_and_default_effort(self):
+        assert model_label("claude-sonnet-5-5") == "sonnet 5.5"
+        assert model_label("gpt-5") == "gpt-5"
+        assert default_effort("claude-opus-5-5") == "medium"
+        assert default_effort("claude-haiku-5-5") == "medium"
+        assert default_effort("claude-sonnet-5-5") == "high"
+
+    def test_preview_starts_at_the_first_definition(self):
+        source = '"""Doc."""\n\nimport requests\n\nURL = "x"\n\n\ndef get():\n    pass\n'
+        assert first_definition(source) == 8
+        assert first_definition("import os\n\nx = 1\n") == 3
+
+
+class TestEngineHooks:
+    def test_engines_use_the_session_ui_and_its_follow_ups(self, session, tmp_path):
+        _st, _t, _view, b = session
+        from reverse_api.engineer import ClaudeEngineer
+
+        bridge_mod.activate(b)
+        try:
+            har = tmp_path / "x.har"
+            har.touch()
+            with (
+                patch("reverse_api.base_engineer.get_scripts_dir", return_value=tmp_path / "scripts"),
+                patch("reverse_api.base_engineer.MessageStore"),
+            ):
+                eng = ClaudeEngineer(run_id="r1", har_path=har, prompt="p", output_dir=str(tmp_path))
+            assert isinstance(eng.ui, LedgerUI)
+            b.follow_ups.put("next step")
+            assert asyncio.run(eng._prompt_follow_up()) == "next step"
+        finally:
+            bridge_mod.activate(None)
+
+    def test_classic_ui_without_a_session(self, tmp_path):
+        from reverse_api.engineer import ClaudeEngineer
+        from reverse_api.tui import ClaudeUI
+
+        har = tmp_path / "x.har"
+        har.touch()
+        with patch("reverse_api.base_engineer.get_scripts_dir", return_value=tmp_path / "scripts"), patch("reverse_api.base_engineer.MessageStore"):
+            eng = ClaudeEngineer(run_id="r1", har_path=har, prompt="p", output_dir=str(tmp_path))
+        assert type(eng.ui) is ClaudeUI
+
+    def test_tool_results_from_user_messages_reach_the_session_ui(self, session, tmp_path):
+        from claude_agent_sdk import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage
+
+        _st, t, _view, b = session
+        from reverse_api.engineer import ClaudeEngineer
+
+        bridge_mod.activate(b)
+        try:
+            har = tmp_path / "x.har"
+            har.touch()
+            with (
+                patch("reverse_api.base_engineer.get_scripts_dir", return_value=tmp_path / "scripts"),
+                patch("reverse_api.base_engineer.MessageStore"),
+            ):
+                eng = ClaudeEngineer(run_id="r1", har_path=har, prompt="p", output_dir=str(tmp_path))
+
+            class Client:
+                async def receive_response(self):
+                    yield AssistantMessage(content=[ToolUseBlock(id="t1", name="Bash", input={"command": "python api_client.py"})], model="m")
+                    yield UserMessage(content=[ToolResultBlock(tool_use_id="t1", content="Found 794 open positions", is_error=False)])
+
+            asyncio.run(eng._process_streaming_response(Client()))
+        finally:
+            bridge_mod.activate(None)
+        assert "Found 794 open positions" in plain(t)
+
+    def test_classic_ui_ignores_user_message_results(self, tmp_path):
+        from claude_agent_sdk import ToolResultBlock, UserMessage
+
+        from reverse_api.engineer import ClaudeEngineer
+
+        har = tmp_path / "x.har"
+        har.touch()
+        with patch("reverse_api.base_engineer.get_scripts_dir", return_value=tmp_path / "scripts"), patch("reverse_api.base_engineer.MessageStore"):
+            eng = ClaudeEngineer(run_id="r1", har_path=har, prompt="p", output_dir=str(tmp_path))
+
+        class Client:
+            async def receive_response(self):
+                yield UserMessage(content=[ToolResultBlock(tool_use_id="t1", content="noise", is_error=False)])
+
+        with patch.object(eng.ui, "tool_result") as tool_result:
+            asyncio.run(eng._process_streaming_response(Client()))
+        tool_result.assert_not_called()
+
+
+class TestSmoothStreaming:
+    def test_deltas_reveal_gradually_then_settle(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        sentence = "Good, the page is loaded. Now let me check the network requests to capture the API calls."
+        for word in sentence.split(" "):
+            ui.stream_text(word + " ")
+        view.tick()
+        partial = plain(t)
+        assert "▍" in partial and "calls." not in partial
+        ui.thinking(sentence)
+        for _ in range(200):
+            view.tick()
+        settled = plain(t)
+        assert "calls." in settled and "▍" not in settled
+
+    def test_items_wait_behind_the_live_message(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        ui.thinking("Now let's test the script.")
+        ui.tool_start("Bash", {"command": "python api_client.py"})
+        assert "01  run" not in plain(t)
+        view.flush_live()
+        text = plain(t)
+        assert text.index("test the script") < text.index("01  run")
+
+    def test_a_second_message_during_a_reveal_follows_the_first(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        ui.thinking("First, the client works as it is.")
+        ui.tool_start("Bash", {"command": "python api_client.py --limit 3"})
+        ui.thinking("Second, the limit flag is in.")
+        for _ in range(300):
+            view.tick()
+        text = plain(t)
+        assert text.count("First, the client works") == 1 and text.count("Second, the limit flag") == 1
+        assert text.index("First") < text.index("01  run") < text.index("Second")
+
+    def test_partial_messages_and_thinking_only_for_the_session(self, session):
+        from reverse_api.repl.bridge import stream_options
+
+        _st, _t, _view, b = session
+        assert stream_options("claude-sonnet-5-5") == {}
+        bridge_mod.activate(b)
+        try:
+            summarized = {"type": "adaptive", "display": "summarized"}
+            assert stream_options("claude-sonnet-5-5") == {"include_partial_messages": True, "thinking": summarized}
+            assert stream_options("claude-haiku-4-5") == {"include_partial_messages": True}
+            assert stream_options("claude-sonnet-4-5") == {"include_partial_messages": True}
+            assert stream_options("claude-opus-4-6")["thinking"] == summarized
+            assert stream_options("sonnet") == {"include_partial_messages": True}
+        finally:
+            bridge_mod.activate(None)
+
+    def test_thinking_streams_in_the_margin_then_settles_folded(self, session):
+        st, t, view, b = session
+        ui = LedgerUI(b)
+        note = "**Planning the capture**\n\nFirst open the board.\nThen watch the requests.\nThen find the jobs endpoint.\nLast, write the client."
+        for piece in note.split(" "):
+            ui.stream_thinking(piece + " ")
+        for _ in range(200):
+            view.tick()
+        live = plain(t)
+        assert "┊" in live and "Planning the capture" not in live, "while streaming the note shows its latest lines"
+        assert st.verb == "thinking"
+        ui.thinking_note(note)
+        ui.stream_text("Opening the board now.")
+        view.flush_live()
+        text = plain(t)
+        assert "Planning the capture" in text and "**" not in text and "+2 lines" in text
+        assert text.index("Planning the capture") < text.index("Opening the board now.")
+        assert st.folded
+
+    def test_engine_forwards_text_deltas(self, tmp_path):
+        from claude_agent_sdk.types import StreamEvent
+
+        from reverse_api.engineer import ClaudeEngineer
+
+        har = tmp_path / "x.har"
+        har.touch()
+        with (
+            patch("reverse_api.base_engineer.get_scripts_dir", return_value=tmp_path / "scripts"),
+            patch("reverse_api.base_engineer.MessageStore"),
+        ):
+            eng = ClaudeEngineer(run_id="r1", har_path=har, prompt="p", output_dir=str(tmp_path))
+        seen: list[str] = []
+        eng.ui.stream_text = seen.append  # type: ignore[attr-defined]
+
+        def delta(kind: str, **fields: str) -> StreamEvent:
+            return StreamEvent(uuid="u", session_id="s", event={"type": "content_block_delta", "delta": {"type": kind, **fields}})
+
+        class Client:
+            async def receive_response(self):
+                yield delta("text_delta", text="Hel")
+                yield delta("text_delta", text="lo")
+                yield delta("input_json_delta", partial_json="{")
+
+        asyncio.run(eng._process_streaming_response(Client()))
+        assert seen == ["Hel", "lo"]
+
+    def test_engine_forwards_thinking(self, tmp_path):
+        from claude_agent_sdk import AssistantMessage, ThinkingBlock
+        from claude_agent_sdk.types import StreamEvent
+
+        from reverse_api.engineer import ClaudeEngineer
+
+        har = tmp_path / "x.har"
+        har.touch()
+        with (
+            patch("reverse_api.base_engineer.get_scripts_dir", return_value=tmp_path / "scripts"),
+            patch("reverse_api.base_engineer.MessageStore"),
+        ):
+            eng = ClaudeEngineer(run_id="r1", har_path=har, prompt="p", output_dir=str(tmp_path))
+        deltas: list[str] = []
+        notes: list[str] = []
+        eng.ui.stream_thinking = deltas.append  # type: ignore[attr-defined]
+        eng.ui.thinking_note = notes.append  # type: ignore[attr-defined]
+
+        class Client:
+            async def receive_response(self):
+                delta = {"type": "thinking_delta", "thinking": "Plan"}
+                yield StreamEvent(uuid="u", session_id="s", event={"type": "content_block_delta", "delta": delta})
+                yield AssistantMessage(content=[ThinkingBlock(thinking="Plan it", signature="sig")], model="claude-sonnet-5-5")
+
+        asyncio.run(eng._process_streaming_response(Client()))
+        assert deltas == ["Plan"] and notes == ["Plan it"]
+
+
+class TestTerminalSafe:
+    def test_flags_and_joiners_are_dropped(self):
+        assert terminal_safe("🇨🇭 Switzerland · 🇩🇪 Germany") == "Switzerland · Germany"
+        assert terminal_safe("ok ✔\ufe0f done 👍🏽") == "ok ✔ done 👍"
+        assert terminal_safe("plain text, café") == "plain text, café"
+
+    def test_agent_messages_and_receipts_are_cleaned(self, session):
+        _st, t, view, b = session
+        ui = LedgerUI(b)
+        ui.tool_start("Bash", {"command": "python api_client.py"})
+        ui.tool_result("Bash", output="🇨🇭 Zürich: 12 jobs")
+        ui.thinking("Found jobs in 🇨🇭 and 🇩🇪.")
+        view.flush_live()
+        assert "\U0001f1e8" not in plain(t) and "Zürich: 12 jobs" in plain(t)
+
+
+class TestCommands:
+    def test_commands_are_echoed(self, app_session):
+        session, _history = app_session
+        session.run_command("/help")
+        assert "› /help" in plain(session.transcript)
+
+    def test_quit_and_commands_are_aliases(self, app_session, monkeypatch):
+        session, _history = app_session
+        quits = []
+        monkeypatch.setattr(session, "quit", lambda: quits.append(True))
+        session.run_command("/quit")
+        assert quits == [True]
+        session.run_command("/commands")
+        assert "› /help" in plain(session.transcript) and "unknown command" not in plain(session.transcript)
+
+    def test_help_says_what_rae_does_and_lists_modes_commands_and_keys(self, app_session):
+        from reverse_api.repl.app import COMMANDS, KEYS, MODES
+
+        session, _history = app_session
+        session.run_command("/help")
+        text = plain(session.transcript)
+        assert "turns a website into an API client" in text and "reverseapi.dev/docs" in text
+        for name in [*MODES, *COMMANDS, *(key for key, _ in KEYS)]:
+            assert name in text, name
+        assert "/messages" not in text
+
+    def test_messages_is_gone(self, app_session):
+        session, _history = app_session
+        session.run_command("/messages abc123")
+        assert "unknown command /messages" in plain(session.transcript)
+        session.buf.text = "/me"
+        assert session.palette_items() == []
+
+    def test_lists_go_around_from_either_end(self, app_session):
+        from reverse_api.repl.app import around
+
+        session, _history = app_session
+        session.open_picker("choose a mode", [("a", "a", ""), ("b", "b", ""), ("c", "c", "")], "c", lambda value: None)
+        session.move_in_picker(1)
+        assert session.st.picker.index == 0
+        session.move_in_picker(-1)
+        assert session.st.picker.index == 2
+        assert around(-1, 4) == 3 and around(4, 4) == 0 and around(3, 0) == 0
+
+    def test_a_blank_line_parts_the_conversation_from_the_bar(self, app_session):
+        session, _history = app_session
+        def last_rows() -> list[str]:
+            shown = "".join(text for _, text, *_ in session.transcript_view(MagicMock(render_info=None)))
+            return [row.rstrip() for row in shown.split("\n")][-3:]
+
+        session.view.notice("the last line")
+        assert last_rows()[1:] == ["   the last line", ""]
+        session.view.out("")
+        assert last_rows() == ["", "   the last line", ""], "a line already blank is not doubled"
+
+    def test_the_menu_finds_commands_by_alias(self, app_session):
+        session, _history = app_session
+        session.buf.text = "/qu"
+        assert [c for c, _ in session.palette_items()] == ["/exit"]
+        session.buf.text = "/c"
+        assert {c for c, _ in session.palette_items()} == {"/clear", "/help"}
+
+    def test_an_exact_command_wins_over_longer_ones(self, app_session):
+        session, _history = app_session
+        session.buf.text = "/mode"
+        assert session.palette_items()[0][0] == "/mode"
+        assert {c for c, _ in session.palette_items()} == {"/mode", "/model"}
+
+    def test_pickers_echo_once_something_is_picked(self, app_session):
+        session, history = app_session
+        session.run_command("/model")
+        assert "/model" not in plain(session.transcript)
+        history.get_history.return_value = [{"run_id": "abc123", "prompt": "p", "timestamp": "2026-10-25T15:47:18"}]
+        history.get_run.return_value = history.get_history.return_value[0]
+        session.run_command("/history")
+        assert "/history" not in plain(session.transcript)
+        pick(session.st, "abc123")
+        assert "› /history abc123" in plain(session.transcript)
+
+    def test_clear_forgets_the_run_id(self, app_session):
+        session, _history = app_session
+        session.st.run_id = "abc123"
+        session.run_command("/clear")
+        assert session.st.run_id is None
+
+    def test_clear_starts_over_with_no_usage(self, app_session):
+        session, _history = app_session
+        st = session.st
+        session.view.user("all jobs on example.com")
+        st.cost, st.tokens, st.step, st.folded, st.last_client = 1.25, 9000, 4, True, Path("api_client.py")
+        session.run_command("/clear")
+        assert session.transcript.items == []
+        assert (st.cost, st.tokens, st.step, st.folded, st.last_client) == (0.0, 0, 0, False, None)
+        assert "$" not in "".join(text for _, text in session.view.status())
+
+    def test_clear_ends_a_waiting_run_and_waits_for_a_running_one(self, app_session):
+        session, _history = app_session
+        st = session.st
+        st.waiting = True
+        session.run_command("/clear")
+        assert session.bridge.follow_ups.get_nowait() is None
+        st.waiting, st.running = False, True
+        session.view.user("keep me")
+        session.run_command("/clear")
+        assert "keep me" in plain(session.transcript) and "a run is in progress" in plain(session.transcript)
+
+    def test_history_shows_a_run_and_offers_actions(self, app_session, tmp_path):
+        session, history = app_session
+        client = tmp_path / "api_client.py"
+        client.write_text("x = 1\n", encoding="utf-8")
+        run = {
+            "run_id": "abc123def456",
+            "prompt": "all open jobs on jobs.ashbyhq.com/openai",
+            "timestamp": "2026-10-25T15:47:18.5",
+            "model": "claude-sonnet-5-5",
+            "mode": "chrome-mcp",
+            "usage": {"estimated_cost_usd": 0.42, "input_tokens": 9000, "output_tokens": 1000},
+            "paths": {"script_path": str(client)},
+        }
+        history.get_history.return_value = [run]
+        history.get_run.return_value = run
+        session.run_command("/history")
+        assert session.st.picker is not None and session.st.picker.items[0][0] == "abc123def456"
+        pick(session.st, "abc123def456")
+        text = plain(session.transcript)
+        assert "› /history" in text and "abc123def456" in text and "sonnet 5.5" in text
+        assert "$0.42 · 10.0k tokens · api_client.py" in text
+        assert [value for value, _, _ in session.st.picker.items] == ["engineer", ""]
+
+    def test_history_with_no_runs(self, app_session):
+        session, history = app_session
+        history.get_history.return_value = []
+        session.run_command("/history")
+        assert session.st.picker is None and "no runs yet" in plain(session.transcript)
+
+    def test_a_resumed_run_shows_the_agents_messages_whole(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "abc123", "prompt": "all jobs", "sdk_session": {"id": "s", "mode": "agent"}}
+        long_message = "The jobs come from a **GraphQL** call. " + "Each page holds twenty jobs and a cursor. " * 8 + "The end."
+        log = [
+            {"type": "prompt", "content": "all jobs", "timestamp": "2026-10-25T15:47:18"},
+            {
+                "type": "tool_start",
+                "content": {"name": "mcp__chrome-devtools__navigate_page", "input": {"url": "https://example.com"}},
+                "timestamp": "2026-10-25T15:47:20",
+            },
+            {"type": "tool_result", "content": {"name": "Bash", "is_error": True, "output": "Traceback"}, "timestamp": "2026-10-25T15:47:21"},
+            {"type": "thinking", "content": long_message, "timestamp": "2026-10-25T15:47:22"},
+        ]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work"):
+            store.return_value.load.return_value = log
+            session.run_command("/resume abc123")
+        text = plain(session.transcript)
+        assert "› all jobs" in text and "01  navigate  https://example.com" in text and "Traceback" in text
+        assert "GraphQL" in text and "**" not in text and "The end." in text, "the agent's message is shown whole"
+        assert "+" not in text.split("The end.")[1], "nothing is folded away"
+
+    def test_an_older_log_without_tool_results_still_ends_on_its_client_card(self, app_session, tmp_path):
+        session, history = app_session
+        client = tmp_path / "api_client.py"
+        client.write_text("import requests\n")
+        history.get_run.return_value = {
+            "run_id": "a1",
+            "prompt": "quotes",
+            "usage": {"estimated_cost_usd": 0.23},
+            "sdk_session": {"id": "s", "mode": "agent"},
+        }
+        verify = {"name": "mcp__verification__report_client_verified", "input": {"summary": "ok"}}
+        log = [
+            {"type": "prompt", "content": "quotes", "timestamp": "2026-11-01T19:14:19"},
+            {"type": "tool_start", "content": verify, "timestamp": "2026-11-01T19:17:20"},
+            {"type": "result", "content": {"script_path": str(client)}, "timestamp": "2026-11-01T19:17:26"},
+        ]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work"):
+            store.return_value.load.return_value = log
+            session.run_command("/resume a1")
+        assert "api_client.py ready" in plain(session.transcript)
+        assert not session.bridge.verified
+
+
+class FakeConfig:
+    """A config_manager over a dict, so settings can be changed and read back."""
+
+    def __init__(self, **values: Any) -> None:
+        from reverse_api.config import DEFAULT_CONFIG
+
+        self.config = {**DEFAULT_CONFIG, **values}
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.config.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        self.config[key] = value
+
+    def update(self, values: dict[str, Any]) -> None:
+        self.config.update(values)
+
+    def load(self) -> None:
+        pass
+
+
+@pytest.fixture
+def settings_session(monkeypatch):
+    from reverse_api.repl.app import Session
+
+    config = FakeConfig(sdk="claude", claude_code_model="claude-sonnet-5-5")
+    monkeypatch.setattr(context, "config_manager", config)
+    monkeypatch.setattr(context, "session_manager", MagicMock())
+    session = Session()
+    session.app = MagicMock()
+    monkeypatch.setattr(session, "call_soon", lambda fn: fn())
+    return session, config
+
+
+class TestSettings:
+    def test_settings_open_in_the_session_with_each_value(self, settings_session):
+        session, _config = settings_session
+        session.run_command("/settings")
+        p = session.st.picker
+        assert p is not None and p.title.startswith("settings")
+        assert ("sdk", "sdk", "claude") in p.items and ("real_time_sync", "real-time sync", "on") in p.items
+        assert ("claude_code_model", "claude model", "sonnet 5.5") in p.items
+        session.app.exit.assert_not_called()  # the session stays on screen
+
+    def test_a_choice_changes_in_place_and_comes_back_to_the_list(self, settings_session):
+        session, config = settings_session
+        session.run_command("/settings")
+        pick(session.st, "sdk")
+        assert [v for v, _, _ in session.st.picker.items] == ["claude", "codex", "copilot", "cursor", "opencode", "hermes", "agy", "antigravity"]
+        pick(session.st, "opencode")
+        assert config.get("sdk") == "opencode" and session.st.sdk == "opencode"
+        assert "◇ sdk  claude → opencode" in plain(session.transcript)
+        p = session.st.picker
+        assert p.title.startswith("settings") and p.items[p.index][0] == "sdk"
+
+    def test_a_toggle_flips_at_once(self, settings_session):
+        session, config = settings_session
+        session.run_command("/settings")
+        pick(session.st, "real_time_sync")
+        assert config.get("real_time_sync") is False and "real-time sync  on → off" in plain(session.transcript)
+        assert session.st.picker.title.startswith("settings")
+
+    def test_enter_on_an_empty_bar_keeps_a_custom_model(self, settings_session):
+        session, config = settings_session
+        config.set("cursor_model", "my-cursor-model")
+        session.run_command("/settings")
+        pick(session.st, "cursor_model")
+        p = session.st.picker
+        assert p.items[p.index][0] == "my-cursor-model"
+        session.choose()
+        assert config.get("cursor_model") == "my-cursor-model"
+
+    def test_typing_a_filter_highlights_the_first_match(self, settings_session):
+        session, _config = settings_session
+        session.run_command("/settings")
+        session.st.picker.index = 3
+        session.buf.text = "out"
+        p = session.st.picker
+        assert session.picker_items(p)[p.index][0] == "output_language"
+
+    def test_a_typed_value_is_saved(self, settings_session):
+        session, config = settings_session
+        session.run_command("/settings")
+        pick(session.st, "copilot_model")
+        assert session.st.picker.typed and session.st.picker.hint
+        session.buf.text = "gpt-4.1-mini"
+        session.choose()
+        assert config.get("copilot_model") == "gpt-4.1-mini" and session.buf.text == ""
+
+    def test_the_default_output_directory_is_none(self, settings_session):
+        session, config = settings_session
+        config.set("output_dir", "/data/rae")
+        session.run_command("/settings")
+        pick(session.st, "output_dir")
+        pick(session.st, "")
+        assert config.get("output_dir") is None
+
+    def test_a_chrome_browser_url_is_typed_and_auto_connect_clears_it(self, settings_session):
+        session, config = settings_session
+        session.run_command("/settings")
+        assert ("chrome_browser_url", "chrome browser url", "auto-connect") in session.st.picker.items
+        pick(session.st, "chrome_browser_url")
+        assert "DevTools address" in session.st.picker.hint
+        session.buf.text = "http://127.0.0.1:9222"
+        session.choose()
+        assert config.get("chrome_browser_url") == "http://127.0.0.1:9222"
+        pick(session.st, "chrome_browser_url")
+        pick(session.st, "")
+        assert config.get("chrome_browser_url") is None
+
+    def test_esc_in_a_choice_goes_back_to_the_list(self, settings_session):
+        session, config = settings_session
+        session.run_command("/settings")
+        pick(session.st, "output_language")
+        pick(session.st, None)
+        assert config.get("output_language") == "python" and session.st.picker.title.startswith("settings")
+
+    def test_opencode_models_open_on_the_configured_one(self, settings_session):
+        session, config = settings_session
+        config.update({"opencode_provider": "google", "opencode_model": "z-current"})
+        catalog = {
+            "default": {"google": "a-default"},
+            "providers": [
+                {
+                    "id": "google",
+                    "models": {
+                        "a-default": {"status": "active", "capabilities": {"toolcall": True}},
+                        "z-current": {"status": "active", "capabilities": {"toolcall": True}},
+                    },
+                }
+            ],
+        }
+        session.pick_opencode_model(catalog, "google")
+        p = session.st.picker
+        assert p.items[p.index][0] == "z-current", "enter keeps the model that is set"
+
+    def test_opencode_models_come_from_its_server_and_can_be_searched(self, settings_session, monkeypatch):
+        from reverse_api.repl import app
+
+        session, config = settings_session
+
+        class Inline:
+            def __init__(self, target, **kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        catalog = {
+            "default": {"google": "gemini-3-flash"},
+            "providers": [
+                {"id": "opencode", "name": "OpenCode Zen", "models": {"big-pickle": {"status": "active", "capabilities": {"toolcall": True}}}},
+                {
+                    "id": "google",
+                    "name": "Google",
+                    "models": {
+                        "gemini-3-flash": {"status": "active", "capabilities": {"toolcall": True}},
+                        "gemini-3-pro": {"status": "active", "capabilities": {"toolcall": True}},
+                    },
+                },
+            ],
+        }
+        monkeypatch.setattr(app.threading, "Thread", Inline)
+        monkeypatch.setattr(model_choices, "load_opencode_catalog", AsyncMock(return_value=catalog))
+        session.run_command("/settings")
+        pick(session.st, "opencode")
+        p = session.st.picker
+        assert p.search and [v for v, _, _ in p.items] == ["opencode", "google", "ollama"]
+        session.buf.text = "goo"
+        assert [v for v, _, _ in session.picker_items(p)] == ["google"]
+        session.choose()
+        assert session.buf.text == "" and [v for v, _, _ in session.st.picker.items] == ["gemini-3-flash", "gemini-3-pro"]
+        pick(session.st, "gemini-3-pro")
+        assert (config.get("opencode_provider"), config.get("opencode_model")) == ("google", "gemini-3-pro")
+        assert "opencode provider / model  opencode / big-pickle → google / gemini-3-pro" in plain(session.transcript)
+        assert session.st.picker.title.startswith("settings")
+
+    def test_a_remote_servers_ollama_models_come_from_its_catalog(self, settings_session, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from reverse_api.repl import app
+
+        session, config = settings_session
+
+        class Inline:
+            def __init__(self, target, **kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        catalog = {
+            "default": {},
+            "providers": [{"id": "ollama", "name": "Ollama", "models": {"qwen3:32b": {"status": "active", "capabilities": {"tools": True}}}}],
+        }
+        monkeypatch.setenv("OPENCODE_BASE_URL", "https://gpu.example")
+        monkeypatch.setattr(app.threading, "Thread", Inline)
+        monkeypatch.setattr(model_choices, "load_opencode_catalog", AsyncMock(return_value=catalog))
+        monkeypatch.setattr("reverse_api.ollama_runtime.ensure_ollama_models", AsyncMock(side_effect=AssertionError("looked here")))
+        session.run_command("/settings")
+        pick(session.st, "opencode")
+        assert [v for v, _, _ in session.st.picker.items] == ["ollama"]  # this machine's models are not the server's
+        pick(session.st, "ollama")
+        assert [v for v, _, _ in session.st.picker.items] == ["qwen3:32b"]
+        pick(session.st, "qwen3:32b")
+        assert (config.get("opencode_provider"), config.get("opencode_model")) == ("ollama", "qwen3:32b")
+
+    def test_typing_while_opencode_loads_is_no_prompt_and_esc_gives_up_on_it(self, settings_session, monkeypatch):
+        from reverse_api.repl import app
+
+        session, _config = settings_session
+        loads = []
+
+        class Later:
+            def __init__(self, target, **kwargs):
+                loads.append(target)
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr(app.threading, "Thread", Later)
+        monkeypatch.setattr(model_choices, "load_opencode_catalog", AsyncMock(return_value={"providers": []}))
+        session.run_command("/settings")
+        pick(session.st, "opencode")
+        loading = session.st.picker
+        assert loading.items == [("", "loading…", "")]
+        session.buf.text = "open"
+        session.choose()
+        assert session.st.picker is loading and not session.st.running
+        pick(session.st, None)
+        loads[0]()  # the catalog arrives after esc
+        assert session.st.picker.title.startswith("settings")
+
+    @pytest.fixture
+    def inline_threads(self, monkeypatch):
+        from reverse_api.repl import app
+
+        class Inline:
+            def __init__(self, target, **kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        monkeypatch.setattr(app.threading, "Thread", Inline)
+
+    def test_a_password_protected_opencode_says_which_variable_to_set(self, settings_session, inline_threads, monkeypatch):
+        from reverse_api.opencode_runtime import OpenCodeAuthError, _auth_message
+
+        session, _config = settings_session
+        denied = OpenCodeAuthError(_auth_message("http://127.0.0.1:4096"))
+        monkeypatch.setattr(model_choices, "load_opencode_catalog", AsyncMock(side_effect=denied))
+        session.run_command("/settings")
+        pick(session.st, "opencode")
+        assert "OPENCODE_PASSWORD" in plain(session.transcript)
+        assert session.st.picker.title.startswith("settings")
+
+    CODEX_MODELS = [
+        CodexModel("gpt-6.1-sol", "GPT-6.1-Sol", True, "medium", (("low", "quick"), ("medium", "balanced"), ("ultra", "longest"))),
+        CodexModel("gpt-6-astra", "GPT-6-Astra", False, "high", (("high", "deep"),)),
+    ]
+
+    def test_codex_models_come_from_the_account_with_its_default_first(self, settings_session, inline_threads, monkeypatch):
+        session, config = settings_session
+        loaded = AsyncMock(return_value=self.CODEX_MODELS)
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", loaded)
+        config.set("codex_home", "/mine")
+        session.run_command("/settings")
+        pick(session.st, "codex_model")
+        loaded.assert_awaited_once_with("/mine")
+        assert session.st.picker.items == [
+            ("", "default", "GPT-6.1-Sol"),
+            ("gpt-6.1-sol", "gpt-6.1-sol", "GPT-6.1-Sol"),
+            ("gpt-6-astra", "gpt-6-astra", "GPT-6-Astra"),
+        ]
+        pick(session.st, "gpt-6-astra")
+        assert config.get("codex_model") == "gpt-6-astra" and "codex model  default → gpt-6-astra" in plain(session.transcript)
+        assert session.st.picker.title.startswith("settings")
+        pick(session.st, "codex_model")
+        pick(session.st, "")
+        assert config.get("codex_model") is None, "the default follows the account rather than a saved model"
+
+    def test_a_saved_codex_model_the_account_lost_stays_selectable(self, settings_session, inline_threads, monkeypatch):
+        session, config = settings_session
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", AsyncMock(return_value=self.CODEX_MODELS))
+        config.set("codex_model", "gpt-5.5-old")
+        session.run_command("/settings")
+        pick(session.st, "codex_model")
+        p = session.st.picker
+        assert p.items[1] == ("gpt-5.5-old", "gpt-5.5-old", "current") and p.items[p.index][0] == "gpt-5.5-old"
+
+    def test_codex_models_that_fail_to_load_say_why(self, settings_session, inline_threads, monkeypatch):
+        session, config = settings_session
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", AsyncMock(side_effect=RuntimeError("Codex SDK not installed")))
+        session.run_command("/settings")
+        pick(session.st, "codex_model")
+        assert "could not load codex models: Codex SDK not installed" in plain(session.transcript)
+        p = session.st.picker
+        assert p.title.startswith("settings") and p.items[p.index][0] == "codex_model"
+
+    def test_esc_while_codex_loads_goes_back_to_its_setting(self, settings_session, monkeypatch):
+        from reverse_api.repl import app
+
+        session, _config = settings_session
+        loads = []
+
+        class Later:
+            def __init__(self, target, **kwargs):
+                loads.append(target)
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr(app.threading, "Thread", Later)
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", AsyncMock(return_value=self.CODEX_MODELS))
+        session.run_command("/settings")
+        pick(session.st, "codex_model")
+        assert session.st.picker.items == [("", "loading…", "")]
+        pick(session.st, None)
+        p = session.st.picker
+        assert p.title.startswith("settings") and p.items[p.index][0] == "codex_model"
+        loads[0]()  # the models arrive after esc
+        assert session.st.picker.title.startswith("settings")
+
+    def test_effort_that_fails_to_load_says_why_and_closes(self, settings_session, inline_threads, monkeypatch):
+        session, config = settings_session
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", AsyncMock(side_effect=RuntimeError("not signed in")))
+        config.set("sdk", "codex")
+        session.reload_settings()
+        session.run_command("/effort")
+        assert "could not load codex models: not signed in" in plain(session.transcript)
+        assert session.st.picker is None, "no list left loading, with no settings to go back to"
+
+    def test_effort_lists_what_the_codex_model_offers(self, settings_session, inline_threads, monkeypatch):
+        session, config = settings_session
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", AsyncMock(return_value=self.CODEX_MODELS))
+        config.set("sdk", "codex")
+        session.reload_settings()
+        session.run_command("/effort")
+        p = session.st.picker
+        assert p.title == "how hard gpt-6.1-sol thinks", "no codex_model: the account's default model"
+        assert p.items == [("", "default", "medium"), ("low", "low", "quick"), ("medium", "medium", "balanced"), ("ultra", "ultra", "longest")]
+        pick(session.st, "ultra")
+        assert config.get("codex_effort") == "ultra" and session.st.codex_effort == "ultra"
+        assert "codex effort  default → ultra" in plain(session.transcript)
+        assert session.st.picker is None, "/effort goes back to the conversation"
+
+    def test_effort_from_settings_goes_back_to_settings(self, settings_session, inline_threads, monkeypatch):
+        session, config = settings_session
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", AsyncMock(return_value=self.CODEX_MODELS))
+        config.update({"codex_model": "gpt-6-astra", "codex_effort": "high"})
+        session.run_command("/settings")
+        pick(session.st, "codex_effort")
+        assert [v for v, _, _ in session.st.picker.items] == ["", "high"] and session.st.picker.index == 1
+        pick(session.st, "")
+        assert config.get("codex_effort") is None
+        p = session.st.picker
+        assert p.title.startswith("settings") and p.items[p.index][0] == "codex_effort"
+
+    def test_a_new_codex_model_drops_an_effort_it_does_not_offer(self, settings_session, inline_threads, monkeypatch):
+        session, config = settings_session
+        monkeypatch.setattr("reverse_api.codex_engineer.codex_models", AsyncMock(return_value=self.CODEX_MODELS))
+        config.set("codex_effort", "ultra")
+        session.run_command("/settings")
+        pick(session.st, "codex_model")
+        pick(session.st, "gpt-6-astra")
+        assert config.get("codex_model") == "gpt-6-astra" and config.get("codex_effort") is None
+        assert "gpt-6-astra offers no ultra" in plain(session.transcript)
+
+    def test_a_codex_run_shows_its_effort_on_the_card(self, settings_session):
+        session, config = settings_session
+        config.update({"sdk": "codex", "codex_effort": "xhigh"})
+        session.reload_settings()
+        LedgerUI(session.bridge).header("run1", "jobs", "gpt-6.1-sol", "codex")
+        assert session.st.run_effort == "xhigh"
+
+    def test_ollama_lists_the_installed_models_that_fit(self, settings_session, inline_threads, monkeypatch):
+        from reverse_api.ollama_runtime import OllamaModel, OllamaStatus
+
+        session, config = settings_session
+        model = OllamaModel(name="qwen3:8b", size=5_000_000_000, capabilities=("completion", "tools"), context_length=131_072, parameter_size="8B")
+        monkeypatch.setattr(model_choices, "load_opencode_catalog", AsyncMock(return_value={"providers": []}))
+        monkeypatch.setattr("reverse_api.ollama_runtime.ensure_ollama_models", AsyncMock(return_value=OllamaStatus(base_url="", models=(model,))))
+        session.run_command("/settings")
+        pick(session.st, "opencode")
+        pick(session.st, "ollama")
+        assert session.st.picker.items == [("qwen3:8b", "qwen3:8b", "8B · 128k context")]
+        pick(session.st, "qwen3:8b")
+        assert (config.get("opencode_provider"), config.get("opencode_model")) == ("ollama", "qwen3:8b")
+
+
+def test_card_path_is_a_link(session, tmp_path):
+    _st, t, view, _b = session
+    client = tmp_path / "api_client.py"
+    view.card(Path(client), 3, "python")
+    handlers = [frag for line in t.lines() for frag in line if len(frag) == 3]
+    assert handlers, "the client name in the card should be clickable"
+
+
+def test_history_details_count_the_tokens_the_card_showed(session):
+    _st, t, view, _b = session
+    usage = {
+        "input_tokens": 24,
+        "output_tokens": 3033,
+        "cache_creation_input_tokens": 14204,
+        "cache_read_input_tokens": 234206,
+        "estimated_cost_usd": 0.11,
+    }
+    view.run_details({"run_id": "c036a0e94b32", "prompt": "Top 100 games on store.steampowered.com/charts", "usage": usage})
+    assert "251.5k tokens" in plain(t), "cache reads and writes count, as on the client card"
+
+
+def test_usage_tokens_counts_each_sdks_cache_and_reasoning_names():
+    from reverse_api.utils import usage_tokens
+
+    opencode = {"input_tokens": 100, "output_tokens": 20, "reasoning_tokens": 5, "cache_read_tokens": 1000, "cache_creation_tokens": 300}
+    copilot = {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 1000, "cache_write_tokens": 300}
+    assert usage_tokens(opencode) == 1425
+    assert usage_tokens(copilot) == 1420
+    assert usage_tokens(None) == 0
+
+
+def test_long_diff_lines_and_binary_output_stay_readable(session, monkeypatch):
+    from reverse_api.repl import transcript, view
+
+    _st, t, ledger, _b = session
+    monkeypatch.setattr(view, "width", lambda: 60)
+    monkeypatch.setattr(transcript, "width", lambda: 60, raising=False)
+    ledger.diff("No rate limiting was observed during testing, but add delays between requests when fetching a lot.", "x = 1", "markdown")
+    ledger.receipt(["200 application/json 1094", "A�,\x00 V����j�\x12H���s�"])
+    lines = [line for line in plain(t).splitlines() if line.strip()]
+    assert all(line.startswith(" " * 15) for line in lines), lines
+    assert "(binary data)" in plain(t) and "\ufffd" not in plain(t)
+    from reverse_api.repl.view import readable
+
+    assert readable("\x1b[32mPASS\x1b[0m tests/test_api.py") == "\x1b[32mPASS\x1b[0m tests/test_api.py", "colors are text"
+    ledger.diff("x" * 200, "y", "python")
+    full = t.full[-1]
+    assert all(not row.no_wrap for row in full.renderables), "ctrl+o keeps long diff lines whole"
+
+
+def test_a_long_step_stays_on_one_line_at_any_width(session, monkeypatch):
+    from reverse_api.repl import transcript, view
+
+    _st, t, _view, b = session
+    for cols in (60, 80, 140):
+        monkeypatch.setattr(view, "width", lambda cols=cols: cols)
+        monkeypatch.setattr(transcript, "width", lambda cols=cols: cols, raising=False)
+        t.clear()
+        LedgerUI(b).tool_start("Bash", {"command": "python /var/folders/bp/4wpy6h8d7s9f9btrd1sbplx40000gn/T/tmp1w10rt4r/api_client.py --limit 5"})
+        lines = [line for line in plain(t).splitlines() if line.strip()]
+        assert len(lines) == 1 and len(lines[0]) <= cols, (cols, lines)
+
+
+def test_an_engineer_run_in_the_session_names_only_its_copy(session, tmp_path, monkeypatch):
+    from reverse_api import cli
+
+    _st, t, _view, b = session
+    out, har = tmp_path / "out", tmp_path / "har"
+    out.mkdir()
+    har.mkdir()
+    (out / "api_client.py").write_text("x = 1\n")
+    (har / "recording.har").write_text("{}")
+    monkeypatch.chdir(tmp_path)
+    history = MagicMock()
+    history.get_run.return_value = {"prompt": "quotes", "paths": {"har_dir": str(har)}}
+    config = MagicMock()
+    config.get.side_effect = lambda key, default=None: {"real_time_sync": False}.get(key, default)
+    printed = io.StringIO()
+    monkeypatch.setattr(context, "session_manager", history)
+    monkeypatch.setattr(context, "config_manager", config)
+    monkeypatch.setattr(engineering, "generate_folder_name", lambda prompt, **_: "quotes")
+    monkeypatch.setattr(engineering, "console", Console(file=printed))
+    monkeypatch.setattr(bridge_mod, "_bridge", b)
+    with patch("reverse_api.engineer.run_reverse_engineering", return_value={"script_path": str(out / "api_client.py"), "usage": {}}):
+        cli.run_engineer("a1")
+    assert printed.getvalue() == "", "the classic end-of-run lines stay out of the session"
+    joined = "".join(line.strip() for line in plain(t).splitlines())
+    assert joined.startswith("copied to") and joined.endswith(str(Path("scripts") / "quotes"))
+    assert (tmp_path / "scripts" / "quotes" / "api_client.py").exists()
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_a_documentation_run_in_the_session_says_it_is_ready(session, tmp_path, monkeypatch, sync):
+    from reverse_api import cli
+
+    _st, t, _view, b = session
+    out, har = tmp_path / "out", tmp_path / "har"
+    out.mkdir()
+    har.mkdir()
+    (out / "openapi.yaml").write_text("openapi: 3.1.0\n")
+    (har / "recording.har").write_text("{}")
+    monkeypatch.chdir(tmp_path)
+    history = MagicMock()
+    history.get_run.return_value = {"prompt": "quotes", "paths": {"har_dir": str(har)}}
+    config = MagicMock()
+    config.get.side_effect = lambda key, default=None: {"real_time_sync": sync}.get(key, default)
+    printed = io.StringIO()
+    monkeypatch.setattr(context, "session_manager", history)
+    monkeypatch.setattr(context, "config_manager", config)
+    monkeypatch.setattr(engineering, "generate_folder_name", lambda prompt, **_: "quotes")
+    monkeypatch.setattr(engineering, "console", Console(file=printed))
+    monkeypatch.setattr(bridge_mod, "_bridge", b)
+    with patch("reverse_api.engineer.run_reverse_engineering", return_value={"script_path": str(out / "openapi.yaml"), "usage": {}}):
+        cli.run_engineer("a1", output_mode="docs")
+    text = plain(t)
+    assert printed.getvalue() == "" and "openapi.yaml documentation ready" in text
+    assert ("copied to" in text) is not sync
+
+
+def test_a_long_workspace_path_wraps_under_itself(session, monkeypatch):
+    from reverse_api.repl import transcript, view
+
+    _st, t, ledger, _b = session
+    monkeypatch.setattr(view, "width", lambda: 60)
+    monkeypatch.setattr(transcript, "width", lambda: 60, raising=False)
+    ledger.workspace(Path("/Users/someone/projects/a-rather-long-folder-name/.reverse-api/runs/scripts/abc123def456"), None)
+    lines = [line for line in plain(t).splitlines() if line.strip()]
+    assert len(lines) > 1 and all(line.startswith(" " * 20) for line in lines[1:]), lines
+
+
+def test_long_errors_notices_and_prompts_wrap_under_their_own_text(session, monkeypatch):
+    from reverse_api.repl import transcript, view
+
+    _st, t, ledger, _b = session
+    monkeypatch.setattr(view, "width", lambda: 60)
+    monkeypatch.setattr(transcript, "width", lambda: 60, raising=False)
+    words = "Claude Code no longer has this run's conversation on this machine · start a new run"
+    for show, indent in ((ledger.error, 5), (ledger.notice, 3), (ledger.user, 3)):
+        t.clear()
+        show(words)
+        lines = [line for line in plain(t).splitlines() if line.strip()]
+        assert len(lines) > 1 and all(line.startswith(" " * indent) for line in lines[1:]), lines
+
+
+class Loop:
+    """Runs call_soon_threadsafe callbacks at once, standing in for the app's loop."""
+
+    def call_soon_threadsafe(self, fn):
+        fn()
+
+
+class TestRunLifecycle:
+    def test_ending_a_waiting_run_stays_busy_until_it_wraps_up(self, app_session):
+        session, _history = app_session
+        session.loop = Loop()
+        st = session.st
+        st.waiting = True
+        session.run_command("/new")
+        assert session.bridge.follow_ups.get_nowait() is None
+        assert st.running and not st.waiting and st.verb == "wrapping up"
+        with patch.object(session, "start") as start:
+            session.submit("the next capture")
+            assert st.queue == ["the next capture"] and not start.called
+            session.finish({"script_path": "x"})
+        start.assert_called_once_with("the next capture")
+        assert not st.running
+
+    def test_a_cut_stream_settles_when_the_run_ends(self, app_session):
+        session, _history = app_session
+        ui = session.bridge.ui()
+        ui.stream_text("Looking at the network ")
+        session.view.error("connection lost")
+        assert "connection lost" not in plain(session.transcript)
+        session.finish(None)
+        text = plain(session.transcript)
+        assert "Looking at the network" in text and "connection lost" in text
+
+    def test_a_stopped_run_takes_its_question_with_it(self, app_session):
+        session, _history = app_session
+        session.loop = Loop()
+        st = session.st
+        typed = session.ask_user({"question": "Which board?", "options": []})
+        assert st.question is typed
+        typed.cancel()
+        session.ask_user({"question": "Which region?", "options": [("EU", "")]})
+        assert st.picker is not None and st.picker.question
+        session.finish(None)
+        assert st.question is None and st.picker is None
+        with patch.object(session, "start") as start:
+            session.submit("all jobs on example.com")
+        start.assert_called_once_with("all jobs on example.com")
+
+    def test_typing_while_the_options_show_answers_in_ones_own_words(self, app_session):
+        session, _history = app_session
+        session.loop = Loop()
+        fut = session.ask_user({"question": "Which board?", "options": [("openai", ""), ("anthropic", "")]})
+        session.buf.text = "ramp"
+        session.choose()
+        assert fut.result() == "ramp" and session.buf.text == "" and session.st.picker is None
+        fut = session.ask_user({"question": "Which board?", "options": [("openai", ""), ("anthropic", "")]})
+        session.st.picker.index = 1
+        session.choose()
+        assert fut.result() == "anthropic"
+
+    def test_a_question_stopped_before_it_shows_stays_away(self, app_session):
+        session, _history = app_session
+        shown = []
+        session.loop = type("Later", (), {"call_soon_threadsafe": lambda self, fn: shown.append(fn)})()
+        fut = session.ask_user({"question": "Which board?", "options": []})
+        fut.cancel()
+        shown[0]()
+        assert session.st.question is None
+
+    def test_relative_tool_paths_render_without_a_link(self, session):
+        _st, t, _view, b = session
+        LedgerUI(b).tool_start("Read", {"file_path": "api_client.py"})
+        assert "read" in plain(t) and "api_client.py" in plain(t)
+
+    def test_windows_file_links_become_drive_and_unc_paths(self, monkeypatch):
+        import nturl2path
+
+        from reverse_api.repl import app
+
+        monkeypatch.setattr(app.sys, "platform", "win32")
+        monkeypatch.setattr(app, "url2pathname", nturl2path.url2pathname)
+        assert app.file_path("file:///C:/Users/test/api_client.py") == "C:\\Users\\test\\api_client.py"
+        assert app.file_path("file://server/share/api_client.py") == "\\\\server\\share\\api_client.py"
+        opened: list[str] = []
+        monkeypatch.setattr(app.os, "startfile", opened.append, raising=False)
+        app.open_target("file:///C:/Users/test/api_client.py")
+        assert opened == ["C:\\Users\\test\\api_client.py"]
+
+
+class TestResume:
+    def _auto(self, tmp_path):
+        from reverse_api.auto_engineer import ClaudeAutoEngineer
+
+        with (
+            patch("reverse_api.agent_mode.get_har_dir", return_value=tmp_path / "har"),
+            patch("reverse_api.base_engineer.get_scripts_dir", return_value=tmp_path / "scripts"),
+            patch("reverse_api.base_engineer.MessageStore"),
+        ):
+            return ClaudeAutoEngineer(run_id="r1", prompt="jobs", model="claude-sonnet-5-5", output_dir=str(tmp_path))
+
+    @staticmethod
+    def _result(session: str, cost: float):
+        from claude_agent_sdk import ResultMessage
+
+        return ResultMessage(
+            subtype="success",
+            duration_ms=0,
+            duration_api_ms=0,
+            is_error=False,
+            num_turns=1,
+            session_id=session,
+            total_cost_usd=cost,
+            usage={"input_tokens": 10, "output_tokens": 2},
+        )
+
+    def test_the_engine_reports_its_session_once(self, tmp_path):
+        from claude_agent_sdk import SystemMessage
+
+        eng = self._auto(tmp_path)
+        seen: list[str] = []
+        eng.on_session = seen.append
+        result = self._result("s-1", 0.4)
+
+        class Client:
+            async def receive_response(self):
+                yield SystemMessage(subtype="init", data={"session_id": "s-1"})
+                yield result
+
+        out = asyncio.run(eng._process_streaming_response(Client()))
+        assert seen == ["s-1"] and eng.sdk_session_id == "s-1"
+        assert out is not None and out["usage"]["estimated_cost_usd"] == pytest.approx(0.4)
+
+    def test_a_resumed_run_reopens_the_session_and_starts_from_the_next_message(self, tmp_path):
+        eng = self._auto(tmp_path)
+        eng.resume_session, eng.cost_before = "s-1", 1.0
+        replies = iter(["now add pagination", None])
+        eng._prompt_follow_up = AsyncMock(side_effect=lambda: next(replies))  # type: ignore[method-assign]
+        queries: list[str] = []
+        result = self._result("s-1", 1.25)
+
+        class Client:
+            def __init__(self, options):
+                self.options = options
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def query(self, text):
+                queries.append(text)
+
+            async def receive_response(self):
+                yield result
+
+        made: list[Client] = []
+
+        def make(options):
+            made.append(Client(options))
+            return made[-1]
+
+        with patch("reverse_api.engineer.ClaudeSDKClient", side_effect=make):
+            out = asyncio.run(eng.analyze_and_generate())
+        assert made[0].options.resume == "s-1"
+        assert queries == ["now add pagination"], "the run's brief is not sent again"
+        assert out is not None and out["usage"]["estimated_cost_usd"] == pytest.approx(0.25), "only this stretch's cost"
+
+    def test_ending_a_resumed_run_before_a_message_is_not_an_error(self, tmp_path):
+        eng = self._auto(tmp_path)
+        eng.resume_session = "s-1"
+        eng._prompt_follow_up = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        client = MagicMock()
+        client.return_value.__aenter__ = AsyncMock(return_value=client.return_value)
+        client.return_value.__aexit__ = AsyncMock(return_value=False)
+        client.return_value.query = AsyncMock()
+        with patch("reverse_api.engineer.ClaudeSDKClient", client):
+            assert asyncio.run(eng.analyze_and_generate()) == {}
+        client.return_value.query.assert_not_called()
+
+    def test_resume_run_picks_the_engine_from_the_saved_session(self, monkeypatch):
+        from reverse_api import cli
+
+        agent = {
+            "run_id": "a1",
+            "prompt": "jobs",
+            "mode": "chrome-mcp",
+            "model": "claude-sonnet-4-6",
+            "sdk_session": {"id": "s-a", "mode": "agent", "model": "claude-opus-5-5", "output_dir": "/custom"},
+        }
+        engineer_run = {
+            "run_id": "e1",
+            "prompt": "cars",
+            "mode": "manual",
+            "model": None,
+            "sdk_session": {"id": "s-e", "mode": "engineer", "output_dir": "/runs", "output_mode": "docs"},
+        }
+        runs = {"a1": agent, "e1": engineer_run, "old": {"run_id": "old", "prompt": "x", "mode": "auto"}}
+        history = MagicMock()
+        history.get_run.side_effect = runs.get
+        config = MagicMock()
+        config.get.side_effect = lambda key, default=None: default
+        monkeypatch.setattr(context, "session_manager", history)
+        monkeypatch.setattr(context, "config_manager", config)
+        with patch.object(cli, "run_auto_capture") as auto, patch.object(cli, "run_engineer") as engineer:
+            cli.resume_run("a1")
+            cli.resume_run("e1")
+            assert cli.resume_run("old") is None
+        auto.assert_called_once_with(
+            prompt="jobs", url=None, model="claude-opus-5-5", output_dir="/custom", agent_provider="chrome-mcp", headless=False, resume=agent
+        )
+        engineer.assert_called_once_with("e1", model=None, output_dir="/runs", output_mode="docs", resume=engineer_run)
+
+    def test_run_totals_add_up_across_a_resume(self):
+        from reverse_api.run_records import run_totals as _run_totals
+
+        before = {"input_tokens": 100, "output_tokens": 10, "estimated_cost_usd": 1.0, "service_tier": "standard"}
+        now = {"input_tokens": 50, "output_tokens": 5, "estimated_cost_usd": 0.25}
+        totals = {"input_tokens": 150, "output_tokens": 15, "estimated_cost_usd": 1.25, "service_tier": "standard"}
+        assert _run_totals(before, now) == totals
+
+    def test_resume_lists_only_runs_with_a_session_and_reopens_the_pick(self, app_session):
+        session, history = app_session
+        run = {"run_id": "a1", "prompt": "jobs on example.com", "timestamp": "2026-10-25T16:00:00", "sdk_session": {"id": "s", "mode": "agent"}}
+        history.history = [run, {"run_id": "old", "prompt": "x", "timestamp": "2026-10-24T10:00:00"}]
+        history.get_history.side_effect = lambda limit=10: history.history[:limit]
+        history.get_run.side_effect = {"a1": run}.get
+        session.run_command("/resume")
+        assert [v for v, _, _ in session.st.picker.items] == ["a1"]
+        with patch.object(session, "work") as work:
+            pick(session.st, "a1")
+        work.assert_called_once()
+        assert session.st.running and session.st.verb == "reopening"
+        assert "› /resume a1" in plain(session.transcript)
+
+    def test_history_offers_resume_only_when_the_run_has_a_session(self, app_session):
+        session, history = app_session
+        run = {"run_id": "a1", "prompt": "jobs", "timestamp": "2026-10-25T16:00:00", "sdk_session": {"id": "s", "mode": "agent"}}
+        history.get_run.return_value = run
+        session.show_run("a1")
+        assert session.st.picker.items[0][0] == "resume"
+        run.pop("sdk_session")
+        session.st.picker = None
+        session.show_run("a1")
+        assert "resume" not in [v for v, _, _ in session.st.picker.items]
+
+    def test_a_resumed_run_replays_its_conversation(self, app_session, tmp_path):
+        session, history = app_session
+        client = tmp_path / "api_client.py"
+        client.write_text("import requests\n\n\nclass Quotes:\n    pass\n")
+        history.get_run.return_value = {
+            "run_id": "a1",
+            "prompt": "quotes",
+            "model": "claude-sonnet-5-5",
+            "sdk": "claude",
+            "usage": {"input_tokens": 8000, "output_tokens": 400, "cache_read_input_tokens": 10000, "estimated_cost_usd": 0.23},
+            "paths": {"script_path": str(client)},
+            "sdk_session": {"id": "s", "mode": "agent", "effort": "xhigh"},
+        }
+        verify = "mcp__verification__report_client_verified"
+        log = [
+            {"type": "prompt", "content": "brief <mission>all quotes on quotes.toscrape.com</mission>", "timestamp": "2026-11-01T19:14:19"},
+            {
+                "type": "tool_start",
+                "content": {"name": "mcp__chrome-devtools__navigate_page", "input": {"url": "https://quotes.toscrape.com/scroll"}},
+                "timestamp": "2026-11-01T19:14:25",
+            },
+            {"type": "thinking", "content": "The quotes come from **GET /api/quotes**.", "timestamp": "2026-11-01T19:16:36"},
+            {"type": "tool_start", "content": {"name": verify, "input": {"summary": "fetched 10 quotes"}}, "timestamp": "2026-11-01T19:17:20"},
+            {"type": "tool_result", "content": {"name": verify, "is_error": False, "output": "recorded"}, "timestamp": "2026-11-01T19:17:20"},
+            {"type": "result", "content": {"script_path": str(client)}, "timestamp": "2026-11-01T19:17:26"},
+        ]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work") as work:
+            store.return_value.load.return_value = log
+            session.run_command("/resume a1")
+        text = plain(session.transcript)
+        assert "› all quotes on quotes.toscrape.com" in text and "brief" not in text
+        assert "navigate" in text and "quotes.toscrape.com/scroll" in text and "GET /api/quotes" in text
+        assert "api_client.py ready" in text and "$0.23" in text and "sonnet 5.5" in text and "3m07s" in text
+        assert "18.4k tokens" in text, "cache tokens count, as on the live card"
+        assert "effort xhigh" in text, "the effort the run thought at"
+        # The replay draws the past run's numbers without making them this session's.
+        assert session.st.cost == 0 and session.st.step == 0 and not session.bridge.verified
+        assert session.st.running and session.st.verb == "reopening"
+        work.assert_called_once()
+
+    def test_a_replayed_log_ignores_entries_that_are_not_messages(self, app_session, tmp_path):
+        session, history = app_session
+        log = tmp_path / "messages" / "a1.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text(
+            "123\n"
+            '{"type": "prompt", "content": "all quotes", "timestamp": "2026-11-01T19:14:19"}\n'
+            '["not", "a", "message"]\n',
+            encoding="utf-8",
+        )
+        history.get_run.return_value = {
+            "run_id": "a1",
+            "prompt": "quotes",
+            "paths": {"har_dir": str(tmp_path / "har" / "a1")},
+        }
+        with patch.object(session, "work"):
+            session.run_command("/resume a1")
+        assert "all quotes" in plain(session.transcript)
+
+    def test_a_replayed_card_names_the_sdk_the_run_ran_on(self, app_session, tmp_path):
+        session, history = app_session
+        session.st.sdk = "claude"
+        client = tmp_path / "api_client.py"
+        client.write_text("import requests\n")
+        # Agent runs in history may keep their SDK only in their SDK session.
+        history.get_run.return_value = {
+            "run_id": "a1",
+            "prompt": "jobs",
+            "usage": {},
+            "paths": {"script_path": str(client)},
+            "sdk_session": {"id": "s", "mode": "agent", "sdk": "codex", "model": "gpt-6.1-sol"},
+        }
+        verify = "mcp__verification__report_client_verified"
+        log = [
+            {"type": "prompt", "content": "<mission>jobs</mission>", "timestamp": "2026-11-11T15:00:00"},
+            {"type": "tool_start", "content": {"name": verify, "input": {"summary": "ok"}}, "timestamp": "2026-11-11T15:01:00"},
+            {"type": "tool_result", "content": {"name": verify, "is_error": False, "output": "recorded"}, "timestamp": "2026-11-11T15:01:00"},
+            {"type": "result", "content": {"script_path": str(client)}, "timestamp": "2026-11-11T15:01:05"},
+        ]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work"):
+            store.return_value.load.return_value = log
+            session.run_command("/resume a1")
+        text = plain(session.transcript)
+        assert "api_client.py ready" in text and "codex" in text and "claude" not in text.split("api_client.py ready")[1]
+
+    def test_a_runs_duration_leaves_out_the_days_it_was_set_aside(self):
+        from reverse_api.repl.app import run_duration
+
+        stamps = ["2026-11-01T19:14:19", "2026-11-01T19:16:19", "2026-11-04T10:00:00", "2026-11-04T10:01:00"]
+        assert run_duration([{"timestamp": s} for s in stamps]) == 180
+        assert run_duration([{"timestamp": "bad"}]) == 0
+
+    def test_the_users_words_come_out_of_each_engines_brief(self):
+        from reverse_api.prompts import load
+        from reverse_api.repl.app import user_words
+
+        assert user_words("x <mission>all quotes</mission> y") == "all quotes"
+        fields = dict.fromkeys(["har_path", "scripts_dir", "existing_client_guidance", "tag_mode_label", "run_id", "har_parent"], "x")
+        fields |= dict.fromkeys(["existing_label", "messages_path", "is_fresh", "existing_artifact"], "x")
+        engineer = load("engineer/user", prompt="all quotes", additional_instructions="", **fields)
+        assert user_words(engineer) == "all quotes"
+        instructed = load("engineer/user", prompt="all quotes", additional_instructions="\n\nAdditional instructions:\nadd paging", **fields)
+        assert user_words(instructed) == "add paging"
+
+    def test_each_replayed_card_shows_its_own_moment(self, app_session, tmp_path):
+        session, history = app_session
+        client = tmp_path / "api_client.py"
+        client.write_text("x = 1\n")
+        history.get_run.return_value = {
+            "run_id": "a1",
+            "prompt": "quotes",
+            "model": "claude-haiku-4-5",
+            "sdk": "claude",
+            "usage": {"input_tokens": 9000, "estimated_cost_usd": 0.5},
+            "paths": {"script_path": str(client)},
+            "sdk_session": {"id": "s", "mode": "engineer", "model": "claude-haiku-5-5"},
+        }
+        verify = {"name": "mcp__verification__report_client_verified", "input": {}}
+        first = {"script_path": str(client), "usage": {"input_tokens": 1000, "estimated_cost_usd": 0.1}, "model": "claude-haiku-4-5"}
+        second = {"script_path": str(client), "usage": {"input_tokens": 2000, "estimated_cost_usd": 0.2}}
+        log = [
+            {"type": "prompt", "content": "quotes", "timestamp": "2026-11-01T19:00:00"},
+            {"type": "tool_start", "content": verify, "timestamp": "2026-11-01T19:00:30"},
+            {"type": "result", "content": first, "timestamp": "2026-11-01T19:01:00"},
+            {"type": "prompt", "content": "more", "timestamp": "2026-11-07T10:00:00"},
+            {"type": "tool_start", "content": verify, "timestamp": "2026-11-07T10:00:30"},
+            {"type": "result", "content": second, "timestamp": "2026-11-07T10:02:00"},
+        ]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work"):
+            store.return_value.load.return_value = log
+            session.run_command("/resume a1")
+        cards = plain(session.transcript).split("api_client.py ready")[1:]
+        assert "1.0k tokens · $0.10" in cards[0] and "haiku 4.5" in cards[0] and "1m00s" in cards[0]
+        assert "2.0k tokens · $0.20" in cards[1] and "haiku 5.5" in cards[1] and "3m00s" in cards[1]
+
+    def test_a_resumed_stretch_starts_its_own_clock_and_needs_its_own_verification(self, app_session, tmp_path):
+        session, history = app_session
+        client = tmp_path / "api_client.py"
+        client.write_text("x = 1\n")
+        history.get_run.return_value = {"run_id": "a1", "prompt": "quotes", "paths": {"script_path": str(client)}, "sdk_session": {"id": "s"}}
+        verify = {"name": "mcp__verification__report_client_verified", "input": {}}
+        result = {"script_path": str(client), "usage": {"input_tokens": 1000}}
+        log = [
+            {"type": "prompt", "content": "brief <mission>quotes</mission>", "timestamp": "2026-11-01T19:00:00"},
+            {"type": "tool_start", "content": verify, "timestamp": "2026-11-01T19:00:30"},
+            {"type": "result", "content": result, "timestamp": "2026-11-01T19:05:00"},
+            {"type": "prompt", "content": "rename it", "opening": True, "timestamp": "2026-11-01T19:06:00"},
+            {"type": "result", "content": result, "timestamp": "2026-11-01T19:07:00"},
+            {"type": "prompt", "content": "and test it", "timestamp": "2026-11-01T19:07:30"},
+            {"type": "tool_start", "content": verify, "timestamp": "2026-11-01T19:08:00"},
+            {"type": "result", "content": result, "timestamp": "2026-11-01T19:08:30"},
+        ]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work"):
+            store.return_value.load.return_value = log
+            session.run_command("/resume a1")
+        text = plain(session.transcript)
+        assert text.count("api_client.py ready") == 2, "the resumed turn that verified nothing gets no card"
+        assert "5m00s" in text and "2m30s" in text, "the resumed stretch's clock starts at its own opening"
+
+
+    def test_a_runs_messages_are_read_from_its_own_folder(self, app_session):
+        from reverse_api.repl.app import run_output_dir
+
+        assert run_output_dir({"sdk_session": {"output_dir": "/data/rae"}, "paths": {"har_dir": "/other/har/a1"}}) == "/data/rae"
+        assert run_output_dir({"paths": {"har_dir": "/data/rae/har/a1"}}) == str(Path("/data/rae"))
+        assert run_output_dir({"run_id": "a1"}) is None and run_output_dir(None) is None
+
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "a1", "prompt": "jobs", "sdk_session": {"id": "s", "mode": "agent", "output_dir": "/data/rae"}}
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work"):
+            store.return_value.load.return_value = []
+            session.run_command("/resume a1")
+        assert store.call_args_list == [call("a1", "/data/rae")]
+
+    def test_an_opencode_resume_continues_in_the_session(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "a1", "prompt": "jobs", "sdk_session": {"id": "s", "mode": "agent", "sdk": "opencode"}}
+        log = [{"type": "thinking", "content": "the jobs come from GraphQL", "timestamp": "2026-10-25T15:47:00"}]
+        session.app = MagicMock()
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work") as work:
+            store.return_value.load.return_value = log
+            session.run_command("/resume a1")
+        assert "GraphQL" in plain(session.transcript) and session.st.running
+        session.app.exit.assert_not_called()
+        with patch.object(session.cli, "resume_run") as resume_run:
+            work.call_args.args[0]()
+        resume_run.assert_called_once_with("a1")
+
+    def test_resume_switches_from_a_conversation_that_waits(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "a1", "prompt": "jobs", "sdk_session": {"id": "s", "mode": "agent"}}
+        session.st.waiting = True
+        with (
+            patch("reverse_api.repl.app.MessageStore") as store,
+            patch.object(session, "work") as work,
+            patch.object(session, "call_soon", side_effect=lambda fn: fn()),
+        ):
+            store.return_value.load.return_value = []
+            session.run_command("/resume a1")
+            assert session.bridge.follow_ups.get_nowait() is None and session.st.verb == "wrapping up"
+            work.assert_not_called()
+            session.finish({})  # the open conversation has wrapped up
+        work.assert_called_once()
+        assert "a run is open" not in plain(session.transcript)
+
+    def test_resume_waits_for_a_run_in_progress(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "a1", "prompt": "jobs", "sdk_session": {"id": "s", "mode": "agent"}}
+        session.st.running = True
+        with patch.object(session, "work") as work:
+            session.run_command("/resume a1")
+        work.assert_not_called()
+        assert session.after_run is None and "a run is in progress · esc stops it" in plain(session.transcript)
+
+    def test_a_failure_the_engine_reported_is_not_repeated(self, app_session):
+        session, _history = app_session
+
+        def failed():
+            session.bridge.ui().error("Not logged in · Please run /login")
+            return {"error": "Agent analysis produced no result."}
+
+        session.work(failed)
+        session.worker.join(5)
+        text = plain(session.transcript)
+        assert text.count("Not logged in") == 1 and "produced no result" not in text
+
+    def test_an_error_in_an_earlier_turn_does_not_hide_how_the_run_ends(self, app_session):
+        session, _history = app_session
+        session.bridge.ui().error("rate limited")
+        session.bridge.follow_ups.put("try again")
+        assert asyncio.run(session.bridge.follow_up()) == "try again"
+        session.finish({"error": "cursor bridge exited with code 3"})
+        assert "cursor bridge exited with code 3" in plain(session.transcript)
+
+    def test_a_resume_asked_for_while_a_run_wraps_up_comes_before_a_queued_prompt(self, app_session):
+        session, _history = app_session
+        reopened, started = [], []
+        session.st.running, session.st.queue = True, ["follow-up text"]
+        def reopen() -> None:
+            reopened.append(True)
+            session.st.running = True  # as reopen does: the resumed run takes the queue as its messages
+
+        session.after_run = reopen
+        with patch.object(session, "call_soon", side_effect=lambda fn: fn()), patch.object(session, "start", side_effect=started.append):
+            session.finish({})
+        assert reopened == [True] and started == [] and session.after_run is None
+        assert session.st.queue == ["follow-up text"], "the resumed conversation takes it as its next message"
+
+    def test_a_queued_resume_keeps_the_session_busy_until_the_app_starts_it(self, app_session):
+        session, _history = app_session
+        later: list = []
+        session.st.running = True
+        session.after_run = lambda: None
+        with patch.object(session, "call_soon", side_effect=later.append):
+            session.finish({})
+        assert session.st.running, "a prompt sent before the resume starts is queued, not a run of its own"
+        later[0]()
+        assert not session.st.running
+
+    def test_a_run_without_a_session_shows_its_conversation_and_why_it_cannot_continue(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "old1", "prompt": "jobs", "timestamp": "2026-10-01T10:00:00"}
+        log = [{"type": "prompt", "content": "all jobs", "timestamp": "2026-10-01T10:00:00"}]
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work") as work:
+            store.return_value.load.return_value = log
+            session.run_command("/resume old1")
+        work.assert_not_called()
+        text = plain(session.transcript)
+        assert "› all jobs" in text and "run old1 saved no session, so it cannot continue" in text
+
+    def test_a_run_without_a_session_waits_for_a_closing_run_before_its_replay(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "old1", "prompt": "jobs", "timestamp": "2026-10-01T10:00:00"}
+        session.st.running, session.bridge.stopping = True, True
+        with patch("reverse_api.repl.app.MessageStore") as store:
+            store.return_value.load.return_value = [{"type": "prompt", "content": "all jobs", "timestamp": "2026-10-01T10:00:00"}]
+            session.run_command("/resume old1")
+            assert "all jobs" not in plain(session.transcript) and session.after_run is not None
+            with patch.object(session, "call_soon", side_effect=lambda fn: fn()):
+                session.finish({})
+        assert "› all jobs" in plain(session.transcript)
+
+    def test_a_prompt_queued_before_a_read_only_replay_still_runs(self, app_session):
+        session, history = app_session
+        history.get_run.return_value = {"run_id": "old1", "prompt": "jobs", "timestamp": "2026-10-01T10:00:00"}
+        session.st.running, session.bridge.stopping, session.st.queue = True, True, []
+        started: list[str] = []
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "start", side_effect=started.append):
+            store.return_value.load.return_value = []
+            session.run_command("/resume old1")
+            session.st.queue.append("all open jobs on example.com")
+            with patch.object(session, "call_soon", side_effect=lambda fn: fn()):
+                session.finish({})
+        assert started == ["all open jobs on example.com"] and session.st.queue == []
+
+    def test_a_log_that_cannot_be_read_falls_back_to_the_runs_details(self, app_session):
+        session, history = app_session
+        run = {"run_id": "a1", "prompt": "jobs", "timestamp": "2026-11-01T19:00:00", "sdk_session": {"id": "s", "mode": "agent"}}
+        history.get_run.return_value = run
+        with patch("reverse_api.repl.app.MessageStore") as store, patch.object(session, "work") as work:
+            store.return_value.load.side_effect = PermissionError("/Volumes/Ext/rae/messages")
+            session.run_command("/resume a1")
+        work.assert_called_once()
+        assert "jobs" in plain(session.transcript)
+
+    def test_new_and_quit_drop_a_pending_resume(self, app_session):
+        session, _history = app_session
+        session.after_run = lambda: None
+        session.run_command("/new")
+        assert session.after_run is None
+        session.after_run = lambda: None
+        session.quit()
+        assert session.after_run is None
+
+    def test_esc_while_a_run_wraps_up_drops_the_queued_prompts(self, app_session):
+        session, _history = app_session
+        session.st.running, session.bridge.stopping, session.st.queue = True, True, ["next"]
+        session.stop()
+        assert session.st.queue == [] and "still wrapping up" in plain(session.transcript)
+
+    def test_a_second_esc_does_not_cut_a_closing_run_short(self, app_session):
+        session, _history = app_session
+        bridge = session.bridge
+        bridge.loop, bridge.task = MagicMock(), MagicMock(done=MagicMock(return_value=False))
+        session.st.waiting = True
+        session.stop()  # ends the conversation that waited for a follow-up
+        session.stop()
+        bridge.loop.call_soon_threadsafe.assert_not_called()
+        session.st.running, session.st.waiting, bridge.stopping = True, False, False
+        session.stop()  # a working run is cancelled once, however often esc is pressed
+        session.stop()
+        assert bridge.loop.call_soon_threadsafe.call_count == 1
+        assert "cannot be stopped" not in plain(session.transcript)
+
+
+class TestEntry:
+    def test_a_subcommand_run_starts_once_the_app_is_up(self, app_session):
+        session, _history = app_session
+        run = MagicMock()
+        session.first = ("jobs on example.com", run)
+        with patch.object(session, "work") as work, patch("reverse_api.utils.check_for_updates", return_value=None):
+            session.start_first()
+            session.start_first()
+        work.assert_called_once_with(run)
+        assert "jobs on example.com" in plain(session.transcript) and session.st.running
+
+    @pytest.mark.parametrize(
+        ("mode", "sdk", "verb"), [("engineer", "claude", "starting"), ("manual", "claude", "recording"), ("agent", "opencode", "starting")]
+    )
+    def test_every_mode_and_sdk_runs_in_the_session(self, app_session, mode, sdk, verb):
+        session, _history = app_session
+        session.app = MagicMock()
+        session.st.mode, session.st.sdk = mode, sdk
+        run = MagicMock()
+        session.first = ("jobs on example.com", run)
+        with patch("reverse_api.utils.check_for_updates", return_value=None), patch.object(session, "work") as work:
+            session.start_first()
+        session.app.exit.assert_not_called()
+        work.assert_called_once_with(run)
+        assert session.st.running and session.st.verb == verb
+
+    def test_an_update_shows_as_a_notice(self, app_session):
+        session, _history = app_session
+        threads = []
+        with patch("reverse_api.repl.app.threading.Thread", side_effect=lambda target, **_: threads.append(target) or MagicMock()):
+            session.start_first()
+        with patch("reverse_api.utils.check_for_updates", return_value="update available: 0.14.0 → 0.15.0"):
+            threads[0]()
+        assert "update available: 0.14.0 → 0.15.0" in plain(session.transcript)
+
+
+class TestEngineerTarget:
+    @pytest.fixture
+    def runs(self, app_session, tmp_path):
+        """A history whose newest run, from chrome-mcp, saved no HAR; the two before it did."""
+        session, history = app_session
+
+        def run(run_id: str, prompt: str, har: bool) -> dict[str, Any]:
+            if har:
+                (tmp_path / run_id).mkdir()
+                (tmp_path / run_id / "recording.har").write_text("{}", encoding="utf-8")
+            return {"run_id": run_id, "prompt": prompt, "timestamp": "2026-11-14T10:00:00", "paths": {"har_dir": str(tmp_path / run_id)}}
+
+        history.history = [
+            run("chrome1", "jobs at stripe", har=False),
+            run("jobs1", "all open jobs on jobs.ashbyhq.com/openai", har=True),
+            run("nba1", "last night's NBA scores", har=True),
+        ]
+        history.get_history.side_effect = lambda limit=10: history.history[:limit]
+        history.get_run.side_effect = lambda run_id: next((r for r in history.history if r["run_id"] == run_id), None)
+        return session
+
+    @staticmethod
+    def seam(session) -> str:
+        return "".join(text for _, text in session.view.seam())
+
+    def test_engineer_mode_works_on_the_latest_run_with_a_har_and_shows_it(self, runs):
+        runs.set_mode("engineer")
+        assert runs.st.engineer_target == ("jobs1", "all open jobs on jobs.ashbyhq.com/openai")
+        assert "engineer · jobs1 all open jobs on jobs.ashbyhq.com/openai" in self.seam(runs)
+        assert runs.placeholder().startswith("what should change")
+        runs.set_mode("agent")
+        assert "jobs1" not in self.seam(runs) and runs.placeholder().startswith("describe the API")
+
+    def test_engineer_lists_the_runs_with_a_har_and_the_choice_holds_until_a_new_capture(self, runs):
+        runs.run_command("/engineer")
+        assert runs.st.picker is not None and [v for v, _, _ in runs.st.picker.items] == ["jobs1", "nba1"]
+        pick(runs.st, "nba1")
+        assert runs.st.mode == "engineer" and runs.st.engineer_target == ("nba1", "last night's NBA scores")
+        assert "last night's NBA scores" in plain(runs.transcript)
+        runs.set_mode("agent")
+        runs.set_mode("engineer")
+        assert runs.st.engineer_target[0] == "nba1"
+        LedgerUI(runs.bridge).header("new1", "jobs", mode="agent")
+        runs.set_mode("agent")
+        runs.set_mode("engineer")
+        assert runs.st.engineer_target[0] == "jobs1"
+
+    def test_the_run_list_waits_for_a_run_wrapping_up_to_record_its_cost(self, runs):
+        runs.st.running, runs.bridge.stopping = True, True
+        runs.run_command("/history")
+        assert runs.st.picker is None and runs.after_run is not None
+        runs.st.running, runs.bridge.stopping = False, False
+        runs.after_run()
+        assert runs.st.picker is not None and runs.st.picker.title == "past runs"
+
+    def test_a_run_without_a_har_cannot_be_chosen(self, runs):
+        runs.run_command("/engineer chrome1")
+        assert runs.st.mode == "agent" and not runs.st.engineer_chosen
+        assert "run chrome1 has no HAR" in plain(runs.transcript)
+
+    def test_a_prompt_goes_to_the_run_engineer_mode_works_on(self, runs):
+        runs.run_command("/engineer nba1")
+        with patch.object(runs, "work") as work:
+            runs.start("add pagination")
+        with patch.object(engineering, "engineer_from_prompt") as engineer:
+            work.call_args.args[0]()
+        assert engineer.call_args == call("add pagination", runs.st.model, run_id="nba1")
+
+    def test_an_engineer_run_names_the_run_it_changes(self, runs):
+        runs.set_mode("engineer")
+        runs.st.run_id = "nba1"  # the previous run
+        with patch.object(runs, "work"):
+            runs.start("add pagination")
+        assert runs.st.run_id is None and "jobs1" in self.seam(runs), "the new run's id comes with its header"
+        LedgerUI(runs.bridge).header("jobs1", "all open jobs on jobs.ashbyhq.com/openai", model="claude-sonnet-5-5", mode="engineer")
+        assert "run jobs1 · engineer · all open jobs on jobs.ashbyhq.com/openai" in plain(runs.transcript)
+        assert "jobs1" in self.seam(runs)
+        # Another run open in engineer mode, such as a resumed agent run, is not the target.
+        LedgerUI(runs.bridge).header("chrome1", "jobs at stripe", mode="agent")
+        assert "jobs1" not in self.seam(runs)
+
+    def test_the_engineer_subcommand_starts_on_its_run(self, runs, monkeypatch):
+        from reverse_api.repl import app as app_mod
+
+        monkeypatch.setattr(app_mod, "Session", lambda: runs)
+        monkeypatch.setattr(runs, "run", AsyncMock())
+        monkeypatch.setattr(runs, "wait_for_run", lambda: None)
+        monkeypatch.setattr(runs, "print_transcript", lambda: None)
+        app_mod.run_session(mode="engineer", target="nba1")
+        assert runs.st.engineer_target == ("nba1", "last night's NBA scores")
+
+    def test_without_any_har_engineer_mode_says_how_to_get_one(self, app_session):
+        session, _history = app_session
+        session.set_mode("engineer")
+        assert session.st.engineer_target is None
+        assert "no run with a HAR yet" in self.seam(session) and session.placeholder().startswith("no HAR yet")
+        session.run_command("/engineer")
+        assert session.st.picker is None and "no run has a HAR to engineer yet" in plain(session.transcript)
+
+
+class TestSubcommands:
+    def test_agent_in_a_terminal_opens_the_session_with_every_option(self, monkeypatch):
+        from click.testing import CliRunner
+
+        from reverse_api import cli
+
+        monkeypatch.setattr(cli, "_in_terminal", lambda: True)
+        with patch.object(cli, "open_session") as session, patch.object(cli, "run_agent_capture") as capture:
+            CliRunner().invoke(cli.main, ["agent", "-p", "jobs", "-u", "https://example.com", "--headless"])
+            mode, model, prompt, run, runner = session.call_args.args
+            run()
+            runner("later task", "claude-opus-5-5")
+        assert (mode, model, prompt) == ("agent", None, "jobs")
+        assert capture.call_args_list[0].kwargs == {
+            "prompt": "jobs",
+            "url": "https://example.com",
+            "model": None,
+            "output_dir": None,
+            "headless": True,
+        }
+        assert capture.call_args_list[1].kwargs == {"prompt": "later task", "model": "claude-opus-5-5", "output_dir": None, "headless": True}
+
+    def test_engineer_keeps_its_output_dir_for_later_prompts(self, monkeypatch):
+        from click.testing import CliRunner
+
+        from reverse_api import cli
+
+        monkeypatch.setattr(cli, "_in_terminal", lambda: True)
+        with patch.object(cli, "open_session") as session, patch.object(cli, "engineer_from_prompt") as later:
+            CliRunner().invoke(cli.main, ["engineer", "abc123", "-o", "/out"])
+            runner = session.call_args.args[4]
+            runner("add pagination", None, "abc123")
+        assert session.call_args.kwargs["target"] == "abc123"
+        later.assert_called_once_with("add pagination", None, "/out", "abc123")
+
+    def test_an_engineer_prompt_is_a_run_id_or_an_instruction_for_its_target(self, monkeypatch, tmp_path):
+        from reverse_api import engineering
+
+        def run(run_id: str, har: bool) -> dict[str, Any]:
+            if har:
+                (tmp_path / run_id).mkdir()
+                (tmp_path / run_id / "recording.har").write_text("{}", encoding="utf-8")
+            return {"run_id": run_id, "paths": {"har_dir": str(tmp_path / run_id)}}
+
+        # The newest run is a chrome-mcp one, which saved no HAR.
+        history = MagicMock()
+        history.history = [run("chrome1", har=False), run("capture1", har=True), run("capture0", har=True)]
+        history.get_history.side_effect = lambda limit=10: history.history[:limit]
+        history.get_run.side_effect = lambda text: {"run_id": text} if text == "abc123" else None
+        monkeypatch.setattr(context, "session_manager", history)
+        with patch.object(engineering, "run_engineer") as engineer:
+            engineering.engineer_from_prompt("abc123", "m", "/out")
+            engineering.engineer_from_prompt("add pagination", "m", "/out")
+            engineering.engineer_from_prompt("add pagination", "m", "/out", run_id="capture0")
+        assert engineer.call_args_list[0] == call("abc123", model="m", output_dir="/out")
+        assert engineer.call_args_list[1] == call("capture1", model="m", output_dir="/out", additional_instructions="add pagination")
+        assert engineer.call_args_list[2] == call("capture0", model="m", output_dir="/out", additional_instructions="add pagination")
+        history.history = history.history[:1]
+        with pytest.raises(RuntimeError, match="no run has a HAR"):
+            engineering.engineer_from_prompt("add pagination")
+
+    def test_without_a_terminal_a_prompt_is_required(self, monkeypatch):
+        from click.testing import CliRunner
+
+        from reverse_api import cli
+
+        monkeypatch.setattr(cli, "_in_terminal", lambda: False)
+        with patch.object(cli, "open_session") as session:
+            agent = CliRunner().invoke(cli.main, ["agent"])
+        session.assert_not_called()
+        assert agent.exit_code == 2
+
+    def test_json_never_opens_the_session(self, monkeypatch):
+        from click.testing import CliRunner
+
+        from reverse_api import cli
+
+        monkeypatch.setattr(cli, "_in_terminal", lambda: True)
+        with patch.object(cli, "open_session") as session, patch.object(cli, "run_agent_capture", return_value={}):
+            CliRunner().invoke(cli.main, ["agent", "-p", "jobs", "--json"])
+        session.assert_not_called()
+
+
+class TestEffortIsClaudeOnly:
+    def test_other_sdks_show_no_effort(self, app_session):
+        session, _history = app_session
+        st = session.st
+        st.sdk, st.model = "copilot", "gpt-5"
+        assert not st.has_effort
+        assert "effort" not in "".join(text for row in session.view.header_rows(0.0) for _, text in row)
+        assert "⌃e" not in "".join(text for _, text in session.view.status())
+        session.cycle_effort()
+        assert st.effort is None
+        session.run_command("/effort")
+        assert st.picker is None and "effort is a claude setting" in plain(session.transcript)
+
+    def test_a_claude_model_without_effort_says_so(self, app_session):
+        session, _history = app_session
+        st = session.st
+        st.sdk, st.model = "claude", "claude-haiku-4-5"
+        session.run_command("/effort")
+        text = plain(session.transcript)
+        assert st.picker is None and "haiku 4.5 has no effort setting" in text and "is a claude setting" not in text
+
+    def test_claude_keeps_its_effort(self, app_session):
+        session, _history = app_session
+        st = session.st
+        st.sdk, st.model = "claude", "claude-opus-5-5"
+        assert st.has_effort and st.effort_label == "medium" and "⌃e" in "".join(text for _, text in session.view.status())
+        st.model = "claude-haiku-4-5"
+        assert not st.has_effort
+
+
+def test_tiny_costs_read_as_under_a_cent(session):
+    from reverse_api.repl.view import money
+
+    st, _t, view, _b = session
+    assert (money(0.004), money(0.0), money(0.07)) == ("<$0.01", "$0.00", "$0.07")
+    st.cost = 0.004
+    assert "<$0.01" in "".join(text for _, text in view.status())
+
+
+class TestReviewedSession:
+    def test_later_prompts_keep_the_subcommand_options(self, app_session):
+        session, _history = app_session
+        runner = MagicMock()
+        session.runners["agent"] = runner
+        with patch.object(session, "work") as work:
+            session.start("all jobs on example.com")
+            work.call_args.args[0]()
+        runner.assert_called_once_with("all jobs on example.com", "claude-sonnet-5-5")
+
+    def test_a_resumed_run_does_not_change_the_next_runs_model(self, session):
+        st, _t, view, b = session
+        LedgerUI(b).header("r1", "p", model="gpt-5", sdk="copilot")
+        assert st.model == "claude-sonnet-5-5" and st.live_model_label == "gpt-5" and st.run_effort is None
+        assert "gpt-5" in "".join(text for _, text in view.seam())
+
+    def test_finishing_clears_the_runs_own_model(self, app_session):
+        session, _history = app_session
+        LedgerUI(session.bridge).header("r1", "p", model="gpt-5", sdk="copilot")
+        session.finish(None)
+        assert session.st.run_model is None and session.st.live_model_label == "sonnet 5.5"
+
+    def test_a_model_change_mid_run_says_it_waits_for_the_next_run(self, app_session):
+        session, _history = app_session
+        session.st.waiting = True
+        session.set_model("claude-opus-5-5")
+        assert "from the next run" in plain(session.transcript)
+
+    def test_the_model_picker_keeps_a_current_model_that_left_the_list(self, app_session):
+        session, _history = app_session
+        session.st.model = "claude-sonnet-4-6"
+        session.run_command("/model")
+        assert session.st.picker.items[0][0] == "claude-sonnet-4-6" and session.st.picker.index == 0
+
+    @pytest.mark.parametrize("waiting", [True, False], ids=["waiting for a follow-up", "mid-turn"])
+    def test_a_second_ctrl_c_leaves_without_cutting_the_runs_cleanup_short(self, app_session, waiting):
+        session, _history = app_session
+        bridge = session.bridge
+        bridge.loop, bridge.task = MagicMock(), MagicMock(done=MagicMock(return_value=False))
+        session.app = MagicMock()
+        session.st.waiting, session.st.running = waiting, not waiting
+        session.interrupt()
+        assert bridge.stopping and not session.app.exit.called
+        cancels = bridge.loop.call_soon_threadsafe.call_count
+        session.interrupt()
+        session.app.exit.assert_called_once()
+        assert bridge.loop.call_soon_threadsafe.call_count == cancels, "the run was not cancelled again"
+        assert "still wrapping up" not in plain(session.transcript)
+
+    def test_ctrl_c_while_quitting_stops_waiting_for_the_run(self, app_session):
+        session, _history = app_session
+        session.worker = MagicMock(is_alive=MagicMock(return_value=True), join=MagicMock(side_effect=KeyboardInterrupt))
+        try:
+            session.wait_for_run(timeout=5)
+        except KeyboardInterrupt:
+            pytest.fail("the ctrl+c escaped, so the transcript would not print")
+
+    def test_quitting_waits_for_the_run_to_wrap_up(self, app_session):
+        session, _history = app_session
+        session.worker = threading.Thread(target=lambda: __import__("time").sleep(0.3))
+        session.worker.start()
+        session.wait_for_run(timeout=5)
+        assert not session.worker.is_alive()
+
+    def test_a_stopped_engineer_run_reads_as_interrupted(self, app_session):
+        session, _history = app_session
+
+        def stopped():
+            raise asyncio.CancelledError
+
+        session.work(stopped)
+        session.worker.join(5)
+        text = plain(session.transcript)
+        assert "interrupted" in text and "CancelledError" not in text
+
+    def test_a_prompt_typed_while_finishing_waits_for_the_queued_one(self, app_session):
+        session, _history = app_session
+        session.loop = Loop()
+        session.st.running, session.st.queue = True, ["queued first"]
+        with patch.object(session, "start") as start:
+            session.finish(None)
+        start.assert_called_once_with("queued first")
+
+    def test_several_answers_are_sent_together(self, app_session):
+        session, _history = app_session
+        session.loop = Loop()
+        fut = session.ask_user({"question": "Which boards?", "options": [("openai", ""), ("anthropic", ""), ("ramp", "")], "multi": True})
+        picker = session.st.picker
+        assert picker.multi
+        session.toggle()
+        picker.index = 2
+        session.toggle()
+        session.choose()
+        assert fut.result() == "openai, ramp"
+
+    def test_typing_resets_the_command_menu_to_the_first_match(self, app_session):
+        session, _history = app_session
+        session.st.palette_index = 3
+        session.buf.text = "/mo"
+        assert session.st.palette_index == 0
+
+    def test_open_works_for_a_client_the_card_does_not_show(self, session, tmp_path):
+        st, t, _view, b = session
+        client = tmp_path / "api_client.py"
+        client.write_text("x = 1\n", encoding="utf-8")
+        LedgerUI(b).success(str(client))
+        assert st.last_client == client and "ready" not in plain(t)
+
+    def test_a_failed_verification_gets_no_card(self, session, tmp_path):
+        st, t, _view, b = session
+        client = tmp_path / "api_client.py"
+        client.write_text("x = 1\n", encoding="utf-8")
+        ui = LedgerUI(b)
+        ui.header("r1", "p", model="claude-sonnet-5-5")
+        ui.tool_start("mcp__verification__report_client_verified", {"summary": "ok"})
+        ui.tool_result("mcp__verification__report_client_verified", is_error=True, output="failed")
+        ui.success(str(client))
+        ui.usage({"input_tokens": 1, "output_tokens": 1, "estimated_cost_usd": 0.01})
+        assert "ready" not in plain(t)
+
+    def test_full_output_keeps_every_line_whole(self, session):
+        _st, t, _view, b = session
+        lines = [f"line {i} " + "x" * 300 for i in range(500)]
+        LedgerUI(b).tool_result("Bash", output="\n".join(lines))
+        console = Console(file=io.StringIO(), width=400, color_system=None)
+        for item in t.full:
+            console.print(item)
+        out = console.file.getvalue()
+        assert all(f"line {i} " + "x" * 300 in out for i in range(500))
+
+    def test_usage_counts_other_sdks_cache_tokens(self, session):
+        st, _t, _view, b = session
+        LedgerUI(b).usage({"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 100, "cache_write_tokens": 20})
+        assert st.tokens == 135
+
+    def test_blank_lines_from_prints_are_kept(self):
+        got: list[Raw] = []
+        writer = TranscriptWriter(got.append)
+        writer.write("a\n\nb\n")
+        writer.write("\n")
+        assert [len(r.lines) for r in got] == [3, 1]
+
+    def test_the_capture_has_no_file_descriptor(self):
+        with pytest.raises(io.UnsupportedOperation):
+            TranscriptWriter(lambda raw: None).fileno()
+
+    def test_dated_model_ids_get_no_adaptive_thinking(self):
+        from reverse_api.repl.bridge import adaptive_thinking
+
+        assert not adaptive_thinking("claude-sonnet-4-20250514") and not adaptive_thinking("claude-opus-4-1")
+        assert adaptive_thinking("claude-sonnet-4-6") and adaptive_thinking("claude-opus-5-5")
+
+    def test_links_with_brackets_stay_whole(self, session):
+        from reverse_api.repl.view import link
+
+        _st, t, view, _b = session
+        markup = link("jobs", "https://example.com/jobs?filter[status]=open")
+        assert "filter%5Bstatus%5D=open" in markup
+        view.out(markup)
+        assert "jobs" in plain(t) and "]=open" not in plain(t)
+
+    def test_reasoning_keeps_dunder_names(self):
+        from reverse_api.repl.view import strip_markdown
+
+        assert strip_markdown("**Plan** call __init__ in my_module") == "Plan call __init__ in my_module"
+
+    def test_history_shows_tiny_costs_as_under_a_cent(self):
+        from reverse_api.repl.view import run_summary
+
+        assert run_summary({"timestamp": "2026-10-26T10:00", "prompt": "p", "usage": {"estimated_cost_usd": 0.002}}).endswith("<$0.01")
+
+    def test_history_shows_the_cost_of_opencode_runs_that_kept_it_as_cost(self):
+        from reverse_api.repl.view import run_summary
+
+        assert run_summary({"timestamp": "2026-10-26T10:00", "prompt": "p", "usage": {"cost": 0.5}}).endswith("$0.50")
+
+    def test_width_is_the_real_terminal_width(self, monkeypatch):
+        import os
+
+        from reverse_api.repl import style
+
+        monkeypatch.setattr(style.shutil, "get_terminal_size", lambda *a, **k: os.terminal_size((30, 10)))
+        assert style.width() == 30
+
+
+class TestReviewedAgain:
+    def test_the_full_output_is_styled_only_when_shown(self, session):
+        from reverse_api.repl.view import Deferred
+
+        _st, t, _view, b = session
+        LedgerUI(b).tool_result("Bash", output="\n".join(f"line {i}" for i in range(50)))
+        full = t.full[-1]
+        assert isinstance(full, Deferred) and full._built is None
+        console = Console(file=io.StringIO(), width=200, color_system=None)
+        console.print(full)
+        assert "line 49" in console.file.getvalue() and full._built is not None
+
+    def test_the_run_effort_follows_the_runs_own_model(self, session):
+        st, _t, _view, b = session
+        st.effort = None
+        LedgerUI(b).header("r1", "p", model="claude-opus-5-5")
+        assert st.run_effort == "medium"
+        st.effort = "max"
+        LedgerUI(b).header("r2", "p", model="claude-opus-5-5")
+        assert st.run_effort == "max"
+
+    def test_the_menu_stays_shut_while_the_agent_awaits_a_typed_answer(self, app_session):
+        session, _history = app_session
+        session.buf.text = "/tmp/capture"
+        assert session.palette_active()
+        session.st.question = Future()
+        assert not session.palette_active()
+
+    def test_quitting_drops_queued_prompts(self, app_session):
+        session, _history = app_session
+        session.st.queue = ["later"]
+        session.quit()
+        assert session.st.queue == []
+
+    @pytest.mark.parametrize(
+        ("mode", "engine"), [("agent", "run_agent_capture"), ("manual", "run_manual_capture"), ("engineer", "engineer_from_prompt")]
+    )
+    def test_the_chosen_model_is_saved_and_reaches_the_engine(self, app_session, mode, engine):
+        session, _history = app_session
+        session.st.mode = mode
+        session.set_model("claude-opus-5-5")
+        context.config_manager.set.assert_called_with("claude_code_model", "claude-opus-5-5")
+        with patch.object(session, "work") as work:
+            session.start("jobs on example.com")
+        with patch.object(engineering if engine == "engineer_from_prompt" else capture, engine) as run:
+            work.call_args.args[0]()
+        call_ = run.call_args
+        assert (call_.kwargs["model"] if "model" in call_.kwargs else call_.args[1]) == "claude-opus-5-5"
+
+
+class TestPortedScreens:
+    def test_opencode_text_parts_stream_and_settle_before_each_step(self, session):
+        _st, t, view, b = session
+        from reverse_api.repl.bridge import OpenCodeLedgerUI
+
+        ui = OpenCodeLedgerUI(b)
+        ui.header("r1", "jobs", model="big-pickle", sdk="opencode", mode="engineer")
+        ui.update_text("The jobs", "The jobs")
+        ui.update_text("The jobs come from GraphQL.", " come from GraphQL.")
+        ui.tool_start("bash", {"command": "ls"})
+        ui.update_text("Now the client.", "Now the client.")
+        ui.update_text("A second part.", "A second part.")
+        ui.stop_streaming()
+        view.flush_live()
+        text = plain(t)
+        assert text.index("The jobs come from GraphQL.") < text.index("01  run") < text.index("Now the client.") < text.index("A second part.")
+        assert text.count("The jobs") == 1
+
+    def test_an_opencode_client_without_a_card_says_where_it_is(self, session, tmp_path):
+        _st, t, _view, b = session
+        from reverse_api.repl.bridge import OpenCodeLedgerUI
+
+        client = tmp_path / "api_client.py"
+        client.write_text("x = 1\n")
+        ui = OpenCodeLedgerUI(b)
+        ui.session_summary({"input_tokens": 10, "estimated_cost_usd": 0.0})
+        ui.success(str(client), None)
+        ui.error("provider refused", unexpected=False)
+        text = "".join(line.strip() for line in plain(t).splitlines())
+        assert "└ in" in plain(t) and str(tmp_path) in text and "provider refused" in text
+
+    def test_esc_ends_the_browsing_and_keeps_the_capture(self, app_session, tmp_path, monkeypatch):
+        pytest.importorskip("playwright")  # ships in the [manual] extra only
+        pytest.importorskip("playwright_stealth")
+
+        session, _history = app_session
+        stopped: list[bool] = []
+        session.bridge.on_stop = lambda: stopped.append(True)
+        assert session.bridge.cancel() and stopped == [True] and session.bridge.on_stop is None
+
+        class Browser:
+            def __init__(self, **kwargs):
+                self.stopped = False
+
+            def stop(self):
+                self.stopped = True
+
+            def start(self, start_url=None):
+                # The user presses esc while browsing.
+                assert bridge_mod._bridge.on_stop is not None
+                bridge_mod._bridge.cancel()
+                return tmp_path / "recording.har"
+
+        monkeypatch.setattr(bridge_mod, "_bridge", session.bridge)
+        with patch("reverse_api.browser.ManualBrowser", Browser), patch.object(capture, "run_engineer") as engineer:
+            result = capture.run_manual_capture(prompt="jobs", output_dir=str(tmp_path))
+        engineer.assert_not_called()
+        assert result["error"] == "interrupted" and session.bridge.on_stop is None
+
+    def test_the_manual_browser_sets_no_signal_handler_in_the_session(self, tmp_path, monkeypatch):
+        pytest.importorskip("playwright")  # ships in the [manual] extra only
+        pytest.importorskip("playwright_stealth")
+        from reverse_api import browser
+
+        monkeypatch.setattr(bridge_mod, "_bridge", MagicMock())
+        b = browser.ManualBrowser(run_id="r1", prompt="jobs", output_dir=str(tmp_path))
+        with patch.object(browser.signal, "signal") as set_handler, patch.object(browser, "sync_playwright", side_effect=RuntimeError("no browser")):
+            with pytest.raises(RuntimeError):
+                b.start()
+        set_handler.assert_not_called()
+
+    def test_a_stop_during_the_first_navigation_keeps_the_capture(self, tmp_path):
+        pytest.importorskip("playwright")  # ships in the [manual] extra only
+        pytest.importorskip("playwright_stealth")
+        from reverse_api import browser
+
+        b = browser.ManualBrowser(run_id="r1", prompt="jobs", output_dir=str(tmp_path))
+        page = MagicMock()
+
+        def stalled(url, wait_until):
+            b.stop()  # esc while the page loads
+            raise TimeoutError("navigation timed out")
+
+        page.goto.side_effect = stalled
+        b._context = MagicMock(pages=[page])
+        b._browse(page, "https://example.com")
+        assert b.stopped
+
+    def test_a_browser_closed_by_the_user_is_not_a_stop(self, tmp_path):
+        pytest.importorskip("playwright")  # ships in the [manual] extra only
+        pytest.importorskip("playwright_stealth")
+        from reverse_api import browser
+
+        b = browser.ManualBrowser(run_id="r1", prompt="jobs", output_dir=str(tmp_path))
+        b._context = MagicMock(pages=[])
+        b._browse(MagicMock(), "about:blank")
+        b.stop()  # esc while the HAR is written: the browsing had already ended
+        assert not b.stopped
+
+    def test_opencode_parts_are_told_apart_by_their_id(self, session):
+        _st, t, view, b = session
+        from reverse_api.repl.bridge import OpenCodeLedgerUI
+
+        ui = OpenCodeLedgerUI(b)
+        ui.update_text("Done", "Done", part_id="p1")
+        ui.update_text("Done", "Done", part_id="p2")
+        ui.update_text("Done checking", " checking", part_id="p3")
+        ui.stop_streaming()
+        view.flush_live()
+        assert plain(t).count("Done") == 3
+
+
+def test_an_update_is_only_a_newer_release():
+    from reverse_api import utils
+
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"info": {"version": "0.14.0"}}
+    with patch("httpx2.get", return_value=response), patch.object(utils, "__version__", "0.15.0"):
+        assert utils.check_for_updates() is None
+    response.json.return_value = {"info": {"version": "0.15.1"}}
+    with patch("httpx2.get", return_value=response), patch.object(utils, "__version__", "0.15.0"):
+        assert "0.15.0 → 0.15.1" in (utils.check_for_updates() or "")
+    assert utils.version_key("0.10.0") > utils.version_key("0.9.3")
+    assert utils.version_key("0.15.0") > utils.version_key("0.15.0rc1") > utils.version_key("0.15.0.dev1")
+    assert utils.version_key("0.15.0.dev2") > utils.version_key("0.15.0.dev1")
+    assert utils.version_key("0.15.0rc1") > utils.version_key("0.15.0rc1.dev1")
+    assert utils.version_key("0.15.0.post1") > utils.version_key("0.15.0.post1.dev1") > utils.version_key("0.15.0")
+
+
+def test_a_kill_quits_the_session_like_ctrl_d(app_session):
+    import signal
+
+    session, _history = app_session
+    loop = MagicMock()
+    with patch("reverse_api.repl.app.asyncio.get_running_loop", return_value=loop), patch.object(session, "build") as build:
+        build.return_value.run_async = AsyncMock()
+        asyncio.run(session.run())
+    handlers = {c.args[0]: c.args[1] for c in loop.add_signal_handler.call_args_list}
+    assert handlers.get(signal.SIGTERM) == session.quit
+    if hasattr(signal, "SIGHUP"):
+        assert handlers.get(signal.SIGHUP) == session.quit
+
+
+class TestSelection:
+    """Dragging over the conversation selects its text and copies it on release."""
+
+    @staticmethod
+    def mouse(kind: MouseEventType, x: int, y: int, button: MouseButton = MouseButton.LEFT) -> MouseEvent:
+        return MouseEvent(position=Point(x=x, y=y), event_type=kind, button=button, modifiers=frozenset())
+
+    @staticmethod
+    def status(session: Any) -> str:
+        return "".join(text for _, text in session.view.status())
+
+    @pytest.fixture
+    def shown(self, app_session, monkeypatch):
+        """A session showing two notices, copying at once; returns (session, copies, screen row of each notice)."""
+        from reverse_api.repl import app
+
+        session, _history = app_session
+        session.loop = Loop()
+        copies: list[str] = []
+        monkeypatch.setattr(app.clipboard, "copy", lambda text, write_raw: copies.append(text))
+        session.copier = MagicMock(submit=lambda copy: copy())
+        session.view.notice("GET /api/jobs returned 200")
+        session.view.notice("the client is ready")
+        session.transcript_view(MagicMock(render_info=None))
+        texts = [text_of(line) for line in session.view_lines]
+        rows = [next(i for i, t in enumerate(texts) if needle in t) - session.view_start for needle in ("GET /api", "the client")]
+        return session, copies, rows
+
+    def test_a_drag_copies_what_it_went_over_and_stays_highlighted(self, shown):
+        session, copies, (row, _) = shown
+        start = text_of(session.view_lines[session.view_start + row]).index("GET")
+        assert session.drag(self.mouse(MouseEventType.MOUSE_DOWN, start, row)) is False, "a click may still open a link"
+        assert session.drag(self.mouse(MouseEventType.MOUSE_MOVE, start + 5, row))
+        assert session.drag(self.mouse(MouseEventType.MOUSE_UP, start + 12, row))
+        assert copies == ["GET /api/jobs"]
+        drawn = session.transcript_view(MagicMock(render_info=None))
+        assert "".join(text for style, text, *_ in drawn if "reverse" in style) == "GET /api/jobs"
+        assert "copied 13 characters" in self.status(session)
+
+    def test_a_drag_over_lines_copies_each_row_without_its_padding(self, shown):
+        session, copies, (first, second) = shown
+        session.drag(self.mouse(MouseEventType.MOUSE_DOWN, 30, second))
+        session.drag(self.mouse(MouseEventType.MOUSE_MOVE, 3, first))
+        session.drag(self.mouse(MouseEventType.MOUSE_UP, 3, first))
+        assert copies == ["GET /api/jobs returned 200\n" + "\n" * (second - first - 1) + "   the client is ready"]
+        assert "lines" in self.status(session)
+
+    def test_a_click_without_a_drag_leaves_links_to_open(self, shown):
+        session, copies, (row, _) = shown
+        assert session.drag(self.mouse(MouseEventType.MOUSE_DOWN, 5, row)) is False
+        assert session.drag(self.mouse(MouseEventType.MOUSE_UP, 5, row)) is False
+        assert session.selection is None and copies == []
+
+    def test_a_drag_let_go_under_the_conversation_copies_to_the_end_of_its_last_line(self, shown):
+        session, copies, (_, row) = shown
+        start = text_of(session.view_lines[session.view_start + row]).index("the client")
+        session.drag(self.mouse(MouseEventType.MOUSE_DOWN, start, row))
+        session.drag(self.mouse(MouseEventType.MOUSE_MOVE, start + 3, row))
+        assert session.drag_below(self.mouse(MouseEventType.MOUSE_MOVE, 2, 0)), "the input bar passes the drag on"
+        assert copies == []
+        assert session.drag_below(self.mouse(MouseEventType.MOUSE_UP, 2, 0))
+        assert copies == ["the client is ready"] and not session.selection.dragging
+
+    def test_the_rest_of_the_screen_leaves_its_own_mouse_events_alone_without_a_drag(self, shown):
+        session, _copies, _rows = shown
+        assert session.drag_below(self.mouse(MouseEventType.MOUSE_UP, 2, 0)) is False
+
+    def test_a_release_the_session_missed_ends_the_drag_on_the_next_move(self, shown):
+        session, copies, (row, _) = shown
+        session.drag(self.mouse(MouseEventType.MOUSE_DOWN, 3, row))
+        session.drag(self.mouse(MouseEventType.MOUSE_MOVE, 8, row))
+        assert session.drag(self.mouse(MouseEventType.MOUSE_MOVE, 20, row, MouseButton.NONE))
+        assert copies == ["GET /a"]
+
+    def test_the_clipboard_is_written_off_the_apps_loop(self, app_session, monkeypatch):
+        from reverse_api.repl import app
+
+        session, _history = app_session
+        session.copier = MagicMock()
+        monkeypatch.setattr(app.clipboard, "copy", MagicMock())
+        session.view.notice("GET /api/jobs")
+        session.transcript_view(MagicMock(render_info=None))
+        row = next(i for i, line in enumerate(session.view_lines) if "GET" in text_of(line)) - session.view_start
+        session.drag(self.mouse(MouseEventType.MOUSE_DOWN, 3, row))
+        session.drag(self.mouse(MouseEventType.MOUSE_UP, 9, row))
+        assert session.copier.submit.call_count == 1 and not app.clipboard.copy.called
+
+    def test_copies_land_in_order_and_skip_a_selection_already_replaced(self, app_session, monkeypatch):
+        from reverse_api.repl import app
+
+        session, _history = app_session
+        session.loop = Loop()
+        first_running, release = threading.Event(), threading.Event()
+        landed: list[str] = []
+
+        def slow_first(text: str, write_raw: Any) -> None:
+            if not landed:
+                first_running.set()
+                release.wait(5)
+            landed.append(text)
+
+        monkeypatch.setattr(app.clipboard, "copy", slow_first)
+        for word in ("one", "two", "three"):
+            session.view.notice(word)
+        session.transcript_view(MagicMock(render_info=None))
+
+        def select(word: str) -> None:
+            i = next(i for i, line in enumerate(session.view_lines) if text_of(line).strip() == word)
+            start = text_of(session.view_lines[i]).index(word)
+            session.drag(self.mouse(MouseEventType.MOUSE_DOWN, start, i - session.view_start))
+            session.drag(self.mouse(MouseEventType.MOUSE_UP, start + len(word) - 1, i - session.view_start))
+
+        select("one")
+        assert first_running.wait(5)
+        select("two")
+        select("three")
+        release.set()
+        session.copier.shutdown(wait=True)
+        assert landed == ["one", "three"], "two was replaced before its turn came"
+
+    def test_typing_or_a_new_width_drops_the_selection(self, shown, monkeypatch):
+        session, _copies, (row, _) = shown
+        session.drag(self.mouse(MouseEventType.MOUSE_DOWN, 3, row))
+        session.buf.insert_text("x")
+        assert session.selection is None
+        session.drag(self.mouse(MouseEventType.MOUSE_DOWN, 3, row))
+        monkeypatch.setattr("reverse_api.repl.app.width", lambda: session.view_width + 10)
+        session.transcript_view(MagicMock(render_info=None))
+        assert session.selection is None
+
+    @staticmethod
+    def on_screen(session: Any, height: int = 60) -> Any:
+        """Draws the conversation through prompt_toolkit's own window, which hands its control character indexes
+        rather than screen columns; returns the screen and a function that sends a mouse event to a cell."""
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.application.current import set_app
+        from prompt_toolkit.input.base import DummyInput
+        from prompt_toolkit.layout import Layout, Window
+        from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+        from prompt_toolkit.layout.screen import Screen, WritePosition
+        from prompt_toolkit.output.base import DummyOutput
+
+        from reverse_api.repl.style import width
+
+        window = Window(wrap_lines=False)
+        window.content = TranscriptControl(lambda: session.transcript_view(window), session.scroll, session.drag)
+        app = Application(layout=Layout(window), input=DummyInput(), output=DummyOutput())
+        with set_app(app):
+            for _ in range(2):  # the second pass sizes the conversation to the window the first one measured
+                screen, handlers = Screen(), MouseHandlers()
+                window.write_to_screen(screen, handlers, WritePosition(xpos=0, ypos=0, width=width(), height=height), "", False, None)
+
+        def send(kind: MouseEventType, x: int, y: int) -> None:
+            with set_app(app):
+                handlers.mouse_handlers[y][x](TestSelection.mouse(kind, x, y))
+
+        return screen, send
+
+    @staticmethod
+    def find(screen: Any, char: str) -> tuple[int, int]:
+        from reverse_api.repl.style import width
+
+        return next((x, y) for y in range(60) for x in range(width()) if screen.data_buffer[y][x].char == char)
+
+    def test_wide_characters_copy_what_was_under_the_pointer_on_screen(self, shown):
+        session, copies, _rows = shown
+        session.view.notice("日本 ok")
+        session.view.out("")
+        screen, send = self.on_screen(session)
+        (hon, y), (k, _) = self.find(screen, "本"), self.find(screen, "k")
+        send(MouseEventType.MOUSE_DOWN, hon + 1, y)  # the right half of 本
+        send(MouseEventType.MOUSE_MOVE, k, y)
+        send(MouseEventType.MOUSE_UP, k, y)
+        assert copies == ["本 ok"]
+
+    def test_a_drag_onto_a_blank_line_stays_where_the_pointer_is(self, shown):
+        session, copies, (_, client) = shown
+        screen, send = self.on_screen(session)
+        x, y = self.find(screen, "G")  # GET /api/jobs returned 200
+        blank = client + 1  # the blank line between the conversation and the bar
+        assert not text_of(session.view_lines[session.view_start + blank])
+        send(MouseEventType.MOUSE_DOWN, x, y)
+        send(MouseEventType.MOUSE_MOVE, 4, blank)
+        send(MouseEventType.MOUSE_UP, 4, blank)
+        assert copies == ["GET /api/jobs returned 200\n   the client is ready"], "not the header above it"
+
+    def test_the_control_hands_a_selection_its_events_and_links_the_rest(self):
+        events: list[MouseEventType] = []
+        control = TranscriptControl(lambda: FormattedText([]), on_scroll=lambda _: None, on_drag=lambda e: events.append(e.event_type) or True)
+        assert control.mouse_handler(self.mouse(MouseEventType.MOUSE_MOVE, 1, 0)) is None
+        assert events == [MouseEventType.MOUSE_MOVE]
+
+
+def test_a_selection_picks_characters_not_screen_columns():
+    assert selected_text([[("", "日本 ok")]], Selection((0, 1), (0, 4))) == "本 ok"
+
+
+def test_a_highlight_keeps_the_link_under_it():
+    handler = MagicMock()
+    out = highlight([("fg:red", "ab", handler)], 1, None)
+    assert out == [("fg:red", "a", handler), ("fg:red reverse", "b", handler)]
+
+
+class TestInputKeys:
+    """Option+Delete reaches the input bar as Esc then Delete, through the session's own key bindings."""
+
+    @pytest.fixture
+    def built(self, app_session, monkeypatch):
+        """The session and its app, on a dummy terminal: a Windows runner has no console to draw on."""
+        from prompt_toolkit.application.current import create_app_session
+        from prompt_toolkit.input.base import DummyInput
+        from prompt_toolkit.output.base import DummyOutput
+
+        from reverse_api.repl import app
+
+        session, _history = app_session
+        monkeypatch.setattr(app, "create_output", lambda stdout: DummyOutput())
+        with create_app_session(input=DummyInput(), output=DummyOutput()):
+            yield session, session.build()
+
+    @staticmethod
+    def press(app: Any, *keys: Any) -> None:
+        from prompt_toolkit.application.current import set_app
+        from prompt_toolkit.key_binding.key_processor import KeyPress
+
+        with set_app(app):
+            app.key_processor.feed_multiple([KeyPress(key, data) for key, data in keys])
+            app.key_processor.process_keys()
+
+    async def test_option_delete_deletes_the_word_before_the_cursor(self, built):
+        from prompt_toolkit.keys import Keys
+
+        session, app = built
+        session.buf.insert_text("fetch all jobs at browserbase")
+        self.press(app, (Keys.Escape, "\x1b"), (Keys.Backspace, "\x7f"))
+        assert session.buf.text == "fetch all jobs at "
+
+    async def test_option_delete_on_an_empty_bar_leaves_the_run_going(self, built, monkeypatch):
+        from prompt_toolkit.keys import Keys
+
+        session, app = built
+        session.st.running = True
+        stop = MagicMock()
+        monkeypatch.setattr(session, "stop", stop)
+        self.press(app, (Keys.Escape, "\x1b"), (Keys.Backspace, "\x7f"))
+        stop.assert_not_called()
+
+    async def test_a_lone_esc_still_stops_the_run_at_once(self, built, monkeypatch):
+        from prompt_toolkit.application.current import set_app
+        from prompt_toolkit.key_binding.key_processor import KeyPress
+        from prompt_toolkit.keys import Keys
+
+        from reverse_api.repl.app import ESC_WAIT
+
+        session, app = built
+        session.st.running = True
+        stop = MagicMock()
+        monkeypatch.setattr(session, "stop", stop)
+        with set_app(app):
+            app.key_processor.feed(KeyPress(Keys.Escape, "\x1b"))
+            app.key_processor.process_keys()
+            stop.assert_not_called()  # it could still be Option+something
+            await asyncio.sleep(ESC_WAIT * 4)
+        stop.assert_called_once()
+
+    def test_the_terminal_reader_waits_as_briefly_for_the_key_after_esc(self, built):
+        """The reader's own wait for what follows a lone Esc, which keys fed to the key processor never reach."""
+        from reverse_api.repl.app import ESC_WAIT
+
+        _session, app = built
+        assert app.ttimeoutlen == ESC_WAIT == app.timeoutlen
+
+
+def test_opencode_browser_tools_read_as_the_browser_tools_they_are():
+    from reverse_api.repl.bridge import short_name
+
+    # OpenCode names them after the server, registered under the run's id (an older OpenCode used the session's).
+    assert short_name("playwright-0f3a9c2b7d41_browser_navigate") == short_name("browser_navigate")
+    assert short_name("chrome-devtools-0f3a9c2b7d41_navigate_page") == short_name("navigate_page")
+    # A resumed run's browser stretch registers its server with the stretch's own id.
+    assert short_name("chrome-devtools-0f3a9c2b7d41-1766300000-a1b2c3_navigate_page") == short_name("navigate_page")
+
+
+TYPED = "typed-" + secrets.token_hex(6)  # what the agent types, made up for each run of the tests
+
+
+@pytest.mark.parametrize(
+    "name,args,shown",
+    [
+        ("fill", {"pageId": 1, "uid": "e12", "value": TYPED}, "e12"),
+        ("browser_type", {"element": "Password textbox", "ref": "e3", "text": TYPED}, "Password textbox"),
+        ("fill_form", {"elements": [{"uid": "e1", "value": TYPED}]}, "a form"),
+        ("type_text", {"text": TYPED}, "a field"),
+        ("press_key", {"key": "Enter"}, "Enter"),
+    ],
+)
+def test_a_typing_step_names_the_field_and_never_the_text(name, args, shown):
+    from reverse_api.repl.bridge import describe
+
+    verb, target, *_ = describe(name, args)
+    assert (verb, target) == ("type", shown) and TYPED not in target
+    assert short_name("playwright-ses_abc123_browser_snapshot") == short_name("browser_snapshot")
+
+
+def test_code_blocks_keep_the_terminal_background():
+    from rich.markdown import Markdown
+
+    from reverse_api.repl.style import CODE_THEME
+
+    buf = io.StringIO()
+    Console(file=buf, force_terminal=True, color_system="truecolor", width=60).print(
+        Markdown("```bash\npython api_client.py --limit 10\n```", code_theme=CODE_THEME)
+    )
+    out = buf.getvalue()
+    assert "api_client.py" in out
+    assert "\x1b[48;" not in out and ";48;" not in out
